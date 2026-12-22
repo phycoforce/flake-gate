@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/phycoforce/flake-gate/internal/gate"
 	"github.com/phycoforce/flake-gate/internal/lockfile"
@@ -32,6 +33,7 @@ type updateArgs struct {
 	PolicyPath string
 	Repo       string
 	Out        string
+	Wait       time.Duration
 	Inputs     []string
 }
 
@@ -48,8 +50,15 @@ func parseUpdateArgs(args []string, errOut io.Writer) (updateArgs, error) {
 	fset.StringVar(&a.PolicyPath, "policy", "", "policy JSON path (default: $FLAKE_GATE_POLICY)")
 	fset.StringVar(&a.Repo, "repo", ".", "directory of the flake, inside a git repository")
 	fset.StringVar(&a.Out, "out", os.Getenv("RUNNER_TEMP"), "directory for the --ci files (default: $RUNNER_TEMP)")
+	fset.DurationVar(&a.Wait, "wait", -1, "how long to wait in total for outages to pass before exiting 2 (default: 15m with --ci, otherwise 0)")
 	if err := fset.Parse(args); err != nil {
 		return updateArgs{}, err
+	}
+	if a.Wait < 0 {
+		a.Wait = 0
+		if a.CI {
+			a.Wait = 15 * time.Minute
+		}
 	}
 	a.Inputs = fset.Args()
 	if a.CI && a.Out == "" {
@@ -122,7 +131,7 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 		return 1, err
 	}
 	defer scratch.Close()
-	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI}
+	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait)}
 	pins, err := c.Pins()
 	if errors.Is(err, fs.ErrNotExist) {
 		return 1, errors.New("flake.lock is missing or not tracked by git - run: nix flake lock && git add flake.lock")
@@ -276,8 +285,9 @@ func borrowGitHubToken(ctx context.Context) {
 // candidate is the scratch copy together with how to bump and judge it.
 type candidate struct {
 	*workspace.Scratch
-	pol policy.Compiled
-	ci  bool
+	pol      policy.Compiled
+	ci       bool
+	patience *patience
 }
 
 func (c *candidate) Pins() (map[string]string, error) {
@@ -300,7 +310,7 @@ func (c *candidate) Bump(ctx context.Context, inputs []string) error {
 
 func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, error) {
 	fmt.Printf(">> gate [%s]: flake-gate\n", label)
-	_, res := executeGate(ctx, executeOptions{Repo: c.Dir, Policy: c.pol})
+	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol})
 	j := update.Judgement{Verdict: res.Verdict}
 	switch res.Verdict {
 	case gate.CannotJudge:

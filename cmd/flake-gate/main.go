@@ -66,6 +66,7 @@ type checkArgs struct {
 	PolicyPath    string
 	Repo          string
 	JSONPath      string
+	Wait          time.Duration
 	Extra         []string // "--" passthrough, e.g. the check-tip task's --override-input
 }
 
@@ -78,6 +79,7 @@ func parseCheckArgs(args []string, errOut io.Writer) (checkArgs, error) {
 	fset.StringVar(&a.PolicyPath, "policy", "", "policy JSON path (default: $FLAKE_GATE_POLICY)")
 	fset.StringVar(&a.Repo, "repo", ".", "repository root (flake ref, baseline path, flake.lock are relative to this)")
 	fset.StringVar(&a.JSONPath, "json", "", "write a machine-readable result to this file")
+	fset.DurationVar(&a.Wait, "wait", 0, "how long to wait for an outage to pass before exiting 2, for example 15m")
 	if err := fset.Parse(args); err != nil {
 		return checkArgs{}, err
 	}
@@ -105,7 +107,7 @@ func runCheck(args []string) int {
 
 	// No whole-run deadline: an expired one would mark every unprobed candidate
 	// unserved. Every HTTP call carries its own timeout.
-	code, result := executeGate(context.Background(), executeOptions{
+	code, result := newPatience(a.Wait).judge(context.Background(), executeOptions{
 		Repo: a.Repo, Cold: a.Cold, WriteBaseline: a.WriteBaseline, Policy: pol, ExtraArgs: a.Extra,
 	})
 
