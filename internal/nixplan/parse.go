@@ -46,7 +46,8 @@ var (
 	re5xxEvidence   = regexp.MustCompile(`unable to download '(https?://[^/']+)[^']*': HTTP error ([0-9]{3})`)
 	reDaemonDied    = regexp.MustCompile(`Nix daemon disconnected unexpectedly|error: (async stream ended|stream ended unexpectedly)`)
 	reIgnoredSubs   = regexp.MustCompile(`ignoring untrusted flake configuration setting '(extra-)?(substituters|binary-caches)'`)
-	reCacheInfoDown = regexp.MustCompile(`unable to download '.*nix-cache-info'|API rate limit exceeded`)
+	reCacheInfoDown = regexp.MustCompile(`unable to download '.*nix-cache-info'`)
+	reRateLimited   = regexp.MustCompile(`API rate limit exceeded`)
 )
 
 // Plan is the parsed result of one dry-run.
@@ -151,15 +152,16 @@ const (
 type NetworkCheckResult struct {
 	CannotJudge bool
 	DaemonDied  bool
-	Reason      string
-	Evidence    []string
+	// Incomplete: nix planned without a cache it could not reach. Its fetches
+	// then show up as builds, so what is not a build is still true.
+	Incomplete bool
+	Reason     string
+	Evidence   []string
 }
 
 // CheckDegradedNetwork treats a substituter 5xx, a generic transport
 // error, a GitHub rate-limit message, or a daemon crash
-// mid-plan as infrastructure facts, not a verdict on this lock - checked
-// regardless of nix's own exit code, since an outage can make nix report a
-// bogus-but-successful plan (fetches reclassified as builds).
+// mid-plan as infrastructure facts, not a verdict on this lock.
 func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 	if nixRC != 0 {
 		if anyLine(planText, NetErrorRe) {
@@ -171,8 +173,11 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		}
 		return NetworkCheckResult{Reason: "evaluation failed"}
 	}
+	if anyLine(planText, reRateLimited) {
+		return NetworkCheckResult{CannotJudge: true, Reason: "the GitHub API rate limit was hit while nix planned", Evidence: uniqHead(matchingLines(planText, reRateLimited), 5)}
+	}
 	if anyLine(planText, reCacheInfoDown) {
-		return NetworkCheckResult{CannotJudge: true, Reason: "a substituter or the GitHub API was unreachable while nix planned", Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5)}
+		return NetworkCheckResult{Incomplete: true, Reason: "a substituter was unreachable while nix planned", Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5)}
 	}
 	return NetworkCheckResult{}
 }

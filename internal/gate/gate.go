@@ -134,6 +134,9 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	if net.CannotJudge {
 		return cannotJudge(net.Reason, net.Evidence, health)
 	}
+	// An unreachable cache only matters if something is missing that it may
+	// have. Everything else in the plan was found without it.
+	outage := net.Incomplete || len(unreachable) > 0
 
 	plan := nixplan.Parse(in.PlanText)
 
@@ -163,6 +166,9 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		res := cannotEverJudge("plan headers present but no records were recognized", unreadableNix, health)
 		res.Stderr = append(planExcerpt(in.PlanText, 15), res.Stderr...)
 		return res
+	}
+	if hasUnknown && outage {
+		return cannotJudge("nix cannot build or fetch some paths, but a cache was unreachable", net.Evidence, health)
 	}
 	if hasUnknown {
 		lines := []string{"!! flake-gate: nix does not know how to build these paths (no deriver, no substituter) - and --dry-run still exits 0 on this:"}
@@ -363,10 +369,10 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	// --write-baseline refuses to measure during an outage: everything a
 	// dead cache would have served would otherwise probe unserved and, via
 	// merge semantics, stay tolerated forever.
-	if in.WriteBaseline && len(unreachable) > 0 {
+	if in.WriteBaseline && outage {
 		lines := append([]string{}, stderrLines...)
 		return appendCannotJudge(Result{Stderr: lines, Health: health, MeasuredUnserved: policy.SortedPnames(measuredUnserved)},
-			"not writing a baseline measured while substituters were unreachable", nil, health, retryAdvice)
+			"not writing a baseline measured while substituters were unreachable", net.Evidence, health, retryAdvice)
 	}
 
 	trivialUnique := policy.SortedPnames(trivialNames)
@@ -374,11 +380,11 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	summary := formatSummary(plan.FetchCount, plan.Download, len(buildDrvs), localCount, fodCount,
 		servedCount, configArtifacts, trivialNames, i686Names, toleratedNames, violations)
 
-	if len(unreachable) > 0 {
+	if outage {
 		if violations > 0 || len(i686Unique) > 0 {
 			// The summary line prints UNCONDITIONALLY before this check:
 			// it still exits 2, but stdout already has the counts.
-			res := appendCannotJudge(Result{Stderr: stderrLines, Health: health}, "violations/i686-tolerated above may be phantoms of the unreachable cache", nil, health, retryAdvice)
+			res := appendCannotJudge(Result{Stderr: stderrLines, Health: health}, "violations/i686-tolerated above may be phantoms of the unreachable cache", net.Evidence, health, retryAdvice)
 			res.Summary = summary
 			return res
 		}

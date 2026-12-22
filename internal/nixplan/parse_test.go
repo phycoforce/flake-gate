@@ -216,13 +216,16 @@ func TestCheckDegradedNetwork_GenericEvalFailureIsNotNetwork(t *testing.T) {
 	}
 }
 
-func TestCheckDegradedNetwork_CacheInfoDownWithZeroExit(t *testing.T) {
-	// nix can exit 0 yet still have failed to reach nix-cache-info - the
-	// case that silently reclassifies fetches as builds, not a hard error.
-	plan := "warning: unable to download 'https://dead.example/nix-cache-info': timeout\n" +
-		"this derivation will be built:\n  /nix/store/abcdefghijklmnopqrstuvwxyz012345-a.drv\n"
-	if r := CheckDegradedNetwork(plan, 0); !r.CannotJudge {
-		t.Fatalf("expected CannotJudge when nix-cache-info was unreachable even on exit 0, got %+v", r)
+func TestCheckDegradedNetwork_ZeroExit(t *testing.T) {
+	const plan = "this derivation will be built:\n  /nix/store/abcdefghijklmnopqrstuvwxyz012345-a.drv\n"
+	for warning, want := range map[string]NetworkCheckResult{
+		"": {},
+		"warning: unable to download 'https://dead.example/nix-cache-info': timeout\n": {Incomplete: true},
+		"warning: API rate limit exceeded for 1.2.3.4\n":                               {CannotJudge: true},
+	} {
+		if r := CheckDegradedNetwork(warning+plan, 0); r.CannotJudge != want.CannotJudge || r.Incomplete != want.Incomplete {
+			t.Errorf("%q: got %+v", warning, r)
+		}
 	}
 }
 
