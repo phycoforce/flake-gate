@@ -1,8 +1,23 @@
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: ["github>phycoforce/renovate-config", ":timezone(Europe/London)"],
-  enabledManagers: ["github-actions"],
+  enabledManagers: ["github-actions", "nix"],
+  // Only the monthly refresh of flake.lock. nixos-unstable moves every few days,
+  // and a PR for each would be noise.
+  nix: { enabled: true },
+  lockFileMaintenance: {
+    automerge: true,
+    automergeType: "pr",
+    automergeStrategy: "squash",
+    ignoreTests: false,
+    platformAutomerge: false,
+  },
   packageRules: [
+    {
+      matchManagers: ["nix"],
+      matchUpdateTypes: ["major", "minor", "patch", "pin", "digest"],
+      enabled: false,
+    },
     {
       // The shared preset merges these straight to main, without waiting for CI.
       description: "One weekly PR, merged by hand unless a rule below says otherwise. A compromised or rushed release is usually caught within days",
