@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,6 +32,9 @@ case "$1 $2" in
 		case "$i" in --*) ;; *) sed -i "/\"$i-node\"/s/\"rev\":\"[a-z]*\"/\"rev\":\"new\"/" flake.lock ;; esac
 	done
 	echo "${STUB_UPDATE_SAYS:-updated}" >&2
+	;;
+"flake metadata")
+	exit "${STUB_METADATA_RC:-0}"
 	;;
 "derivation show")
 	shift 2
@@ -418,5 +422,80 @@ func TestParseUpdateArgs(t *testing.T) {
 	}
 	if a, _ := parseUpdateArgs([]string{"--ci", "--wait", "0"}, os.Stderr); a.Wait != 0 {
 		t.Errorf("--wait 0 must switch waiting off, got %v", a.Wait)
+	}
+}
+
+func TestExecuteUpdate_Submodules(t *testing.T) {
+	r := newRig(t)
+	mod := t.TempDir()
+	setup := exec.Command("sh", "-euc", `
+		git() { command git -c user.name=t -c user.email=t@t -c protocol.file.allow=always "$@"; }
+		cd "$0"; git init -q; echo m >m; git add .; git commit -qm1
+		cd "$1"; git submodule --quiet add "$0" mod; git submodule --quiet add "$0" absent; git commit -qm mod
+		git submodule --quiet deinit -f absent`, mod, r.repo)
+	if out, err := setup.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	r.pol.Toplevel = ".?submodules=1#x"
+	r.pol.Update.Checks = append(r.pol.Update.Checks, policy.Check{Name: "reads it", Run: "test -e mod/m"})
+
+	stdout := os.Stdout
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = pw
+	code, err := r.run(t, updateArgs{Inputs: []string{"a"}})
+	os.Stdout = stdout
+	pw.Close()
+	said, _ := io.ReadAll(pr)
+	if code != 0 || err != nil || r.state(t) != "new old old" {
+		t.Fatalf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if !strings.Contains(string(said), "not checked out: the submodule absent\n") {
+		t.Errorf("said:\n%s", said)
+	}
+	if log := slurp(r.log); !strings.Contains(log, "|flake update a --flake .?submodules=1\n") || !strings.Contains(log, "|flake metadata .?submodules=1 ") {
+		t.Errorf("nix calls:\n%s", log)
+	}
+
+	// Nix needs the absent one: no input is to blame, so none is tried.
+	t.Setenv("STUB_METADATA_RC", "1")
+	if code, err := r.run(t, updateArgs{Inputs: []string{"b"}}); code != 1 || err == nil || !strings.Contains(err.Error(), "(absent) - run: git submodule update --init --recursive") {
+		t.Errorf("code %d, err %v", code, err)
+	}
+	if strings.Contains(slurp(r.log), "|flake update b") {
+		t.Error("went on without the submodule")
+	}
+	t.Setenv("STUB_METADATA_RC", "0")
+
+	r.pol.Update.Checks = []policy.Check{{Name: "writes it", Run: "echo x >mod/m"}}
+	if _, err := r.run(t, updateArgs{Inputs: []string{"b"}}); err == nil || !strings.Contains(err.Error(), "changed the submodule mod") {
+		t.Errorf("err = %v", err)
+	}
+	if got := slurp(filepath.Join(r.repo, "mod", "m")); got != "m\n" || r.state(t) != "new old old" {
+		t.Errorf("mod/m = %q, lock %s: something was written", got, r.state(t))
+	}
+}
+
+// Any other reference would make nix read, and even lock, the real
+// repository from inside the copy.
+func TestExecuteUpdate_RefusesAToplevelThatIsNotTheCopy(t *testing.T) {
+	for toplevel, ok := range map[string]bool{
+		".#x": true, "#x": true, "./#x": true, ".?submodules=1#x": true, "git+file:.?submodules=1#x": true, "path:.#x": true,
+		"/etc/nixos#x": false, "git+file:///etc/nixos?submodules=1#x": false, "path:/etc/nixos#x": false, "github:me/flake#x": false,
+		"nixpkgs#x": false, "..#x": false, "./hosts#x": false, ".?dir=hosts#x": false, ".?ref=main#x": false, ".?submodules=1&rev=abc#x": false,
+	} {
+		if got := isHere(toplevel); got != ok {
+			t.Errorf("isHere(%q) = %v", toplevel, got)
+		}
+	}
+	r := newRig(t)
+	r.pol.Toplevel = "git+file://" + r.repo + "?submodules=1#x"
+	if code, err := r.run(t, updateArgs{}); code != 1 || err == nil || !strings.Contains(err.Error(), ".?submodules=1#attribute") {
+		t.Errorf("code %d, err %v", code, err)
+	}
+	if calls := slurp(r.log); calls != "" || r.state(t) != "old old old" {
+		t.Errorf("lock %s, nix was called:\n%s", r.state(t), calls)
 	}
 }

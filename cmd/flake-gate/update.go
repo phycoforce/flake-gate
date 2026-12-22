@@ -9,9 +9,11 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -100,6 +102,9 @@ func runUpdate(args []string) int {
 }
 
 func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int, error) {
+	if !isHere(pol.Toplevel) {
+		return 1, fmt.Errorf("the toplevel %q is not the flake in the current directory, so update would judge that one instead of its copy - write it as .#attribute or .?submodules=1#attribute", pol.Toplevel)
+	}
 	// A git hook exports these, and they would point every git and nix call
 	// made in the scratch copy back at the real repository.
 	for _, name := range []string{
@@ -138,6 +143,11 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 	}
 	if err != nil {
 		return 1, err
+	}
+	if len(scratch.Absent) > 0 {
+		if err := c.readableOnceChanged(ctx); err != nil {
+			return 1, err
+		}
 	}
 	targets, err := selectInputs(pins, a.Inputs)
 	if err != nil {
@@ -298,10 +308,43 @@ func (c *candidate) Pins() (map[string]string, error) {
 	return lockfile.Pins(data)
 }
 
+// readableOnceChanged finds out before any input takes the blame whether nix
+// needs the submodules that are not checked out. It fetches those of a clean
+// tree itself, but wants all of them there once flake.lock has changed.
+func (c *candidate) readableOnceChanged(ctx context.Context) error {
+	names := strings.Join(c.Absent, ", ")
+	fmt.Printf(">> flake-update: not checked out: the submodule %s\n", names)
+	lock, err := os.OpenFile(filepath.Join(c.Dir, "flake.lock"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = lock.WriteString("\n")
+	if err := errors.Join(err, lock.Close()); err != nil {
+		return err
+	}
+	if err := nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig); err != nil {
+		return fmt.Errorf("nix cannot read this flake with a changed flake.lock while a submodule is not checked out (%s) - run: git submodule update --init --recursive\n%w", names, err)
+	}
+	return c.Restore()
+}
+
+// isHere reports whether a flake reference means the working tree of the
+// current directory. Only then does it mean the scratch copy when nix runs
+// there.
+func isHere(toplevel string) bool {
+	ref, _, _ := strings.Cut(toplevel, "#")
+	ref, query, _ := strings.Cut(ref, "?")
+	for _, scheme := range []string{"path:", "git+file:"} {
+		ref = strings.TrimPrefix(ref, scheme)
+	}
+	params, err := url.ParseQuery(query)
+	return err == nil && path.Clean(ref) == "." && !params.Has("dir") && !params.Has("ref") && !params.Has("rev")
+}
+
 var rateLimit = regexp.MustCompile(`API rate limit exceeded|using cached version`)
 
 func (c *candidate) Bump(ctx context.Context, inputs []string) error {
-	out, err := nixexec.FlakeUpdate(ctx, c.Dir, inputs, c.pol.AcceptFlakeConfig, os.Stderr)
+	out, err := nixexec.FlakeUpdate(ctx, c.Dir, c.pol.Toplevel, inputs, c.pol.AcceptFlakeConfig, os.Stderr)
 	if rateLimit.MatchString(out) {
 		return update.ErrRateLimited
 	}

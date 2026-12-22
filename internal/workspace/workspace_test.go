@@ -349,14 +349,6 @@ func TestNew_DirectoryReplacedByAFile(t *testing.T) {
 	}
 }
 
-func TestNew_RefusesASubmodule(t *testing.T) {
-	src := repo(t)
-	sh(t, src, "git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),mod")
-	if _, err := New(context.Background(), src); err == nil || !strings.Contains(err.Error(), "mod is a submodule") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
 func TestNew_MergeConflict(t *testing.T) {
 	src := repo(t)
 	sh(t, src, `
