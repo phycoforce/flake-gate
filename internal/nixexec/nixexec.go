@@ -24,11 +24,12 @@ import (
 )
 
 // DryRunOptions builds this exact argv shape:
-// <toplevel> --dry-run [--accept-flake-config] --log-format raw
+// <toplevel> --dry-run [--accept-flake-config]
 // --no-write-lock-file --option narinfo-cache-positive-ttl 3600
 // --option narinfo-cache-negative-ttl <seconds this has been running>
 // [--store X] [--option accept-flake-config false
-// --option substituters "<space-joined>"] [extra args], stdin=/dev/null.
+// --option substituters "<space-joined>"] [extra args] --log-format raw
+// --option eval-cache false, stdin=/dev/null.
 type DryRunOptions struct {
 	Dir      string
 	Toplevel string
@@ -81,6 +82,15 @@ func DryRunPlan(ctx context.Context, opts DryRunOptions) (stderr string, exitCod
 	return errBuf.String(), -1, runErr
 }
 
+// Evaluate plans again, so verbosely that nix names every derivation. The two
+// settings are Nix's and Lix's own way to name imports; each only warns about
+// the other's.
+func Evaluate(ctx context.Context, opts DryRunOptions) (said string, exitCode int, err error) {
+	opts.ExtraArgs = append(slices.Clone(opts.ExtraArgs), "-vvv",
+		"--option", "trace-import-from-derivation", "true", "--option", "warn-import-from-derivation", "true")
+	return DryRunPlan(ctx, opts)
+}
+
 var started = time.Now()
 
 func dryRunArgs(opts DryRunOptions) []string {
@@ -90,7 +100,7 @@ func dryRunArgs(opts DryRunOptions) []string {
 	}
 	// Nix remembers for a month what a cache had. What it had not is only
 	// good for the candidates of this run.
-	args = append(args, "--log-format", "raw", "--no-write-lock-file",
+	args = append(args, "--no-write-lock-file",
 		"--option", "narinfo-cache-positive-ttl", "3600", "--option", "narinfo-cache-negative-ttl", strconv.Itoa(int(time.Since(started).Seconds())))
 	if opts.Store != "" {
 		args = append(args, "--store", opts.Store)
@@ -99,7 +109,9 @@ func dryRunArgs(opts DryRunOptions) []string {
 		args = append(args, "--option", "accept-flake-config", "false",
 			"--option", "substituters", strings.Join(opts.SubstitutersOverride, " "))
 	}
-	return append(args, opts.ExtraArgs...)
+	// Last, so that nothing wins over them: another format hides the plan, and a
+	// cached evaluation hides what it once built.
+	return append(append(args, opts.ExtraArgs...), "--log-format", "raw", "--option", "eval-cache", "false")
 }
 
 // ConfigSources asks nix, and the flake in dir or above it, for everything

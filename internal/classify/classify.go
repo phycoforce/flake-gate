@@ -158,7 +158,8 @@ func storeName(p string) string {
 
 // Classify turns decoded derivations into Rows, sorted by Drv so output
 // order is deterministic (jq's to_entries has no guaranteed order).
-func Classify(derivs map[string]Derivation) []Row {
+// Of those in whole every output counts, not only what the others need.
+func Classify(derivs map[string]Derivation, whole ...string) []Row {
 	// Nix builds a derivation because something else it builds needs an output
 	// that is missing. Outputs nothing needs may well be in no cache.
 	needed := map[string]map[string]bool{}
@@ -174,6 +175,9 @@ func Classify(derivs map[string]Derivation) []Row {
 				}
 			}
 		}
+	}
+	for _, drv := range whole {
+		delete(needed, storeName(drv))
 	}
 	rows := make([]Row, 0, len(derivs))
 	for drv, d := range derivs {

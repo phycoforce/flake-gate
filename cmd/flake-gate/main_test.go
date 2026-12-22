@@ -62,6 +62,13 @@ func TestParseCheckArgs_Defaults(t *testing.T) {
 	}
 }
 
+func TestParseCheckArgs_RefusesQuiet(t *testing.T) {
+	var said strings.Builder
+	if _, err := parseCheckArgs([]string{"--cold", "--", "--quiet"}, &said); err == nil || !strings.Contains(said.String(), "remove --quiet") {
+		t.Errorf("err %v, said %q", err, said.String())
+	}
+}
+
 func TestParseCheckArgs_UnknownFlagErrors(t *testing.T) {
 	if _, err := parseCheckArgs([]string{"--not-a-real-flag"}, io.Discard); err == nil {
 		t.Fatalf("expected an error for an unknown flag")

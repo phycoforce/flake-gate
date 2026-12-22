@@ -42,6 +42,7 @@ type ViolationRow struct {
 	Hint        string // set when Kind == "blocked"
 	HydraClass  string // set when Kind is "blocked" or "new"
 	HydraDetail string
+	DuringEval  bool // nix built it to evaluate, so its plan does not list it
 }
 
 // Counts mirrors the summary line's tallies, kept structured for --json.
@@ -82,6 +83,9 @@ type Result struct {
 	// NotMeasured are unserved rows --write-baseline leaves out: Hydra failed
 	// to build them or is not done, so waiting fixes them.
 	NotMeasured []ViolationRow
+	// Settled are builds of evaluation that no later lock of this run has to be
+	// judged for again.
+	Settled []string
 }
 
 // Input bundles everything the gate reads from its environment, nix, and
@@ -98,10 +102,13 @@ type Input struct {
 	NixConfig func() (nixconf.Sources, bool)
 	// Elsewhere: the system is for another machine, so the caches nix uses on
 	// this one say little about it.
-	Elsewhere      bool
-	Baseline       baseline.Baseline
-	Policy         policy.Compiled // env overrides already applied
-	NixpkgsAgeDays *int            // optional, only for the empty-plan message
+	Elsewhere bool
+	Baseline  baseline.Baseline
+	Policy    policy.Compiled // env overrides already applied
+	// BuiltEarlier are derivations this lock needs that nix built while it
+	// evaluated another one in this run. It does not say so again.
+	BuiltEarlier   []string
+	NixpkgsAgeDays *int // optional, only for the empty-plan message
 	WriteBaseline  bool
 	Cold           bool // planned against an empty store
 	NoBaselineFile bool
@@ -149,10 +156,16 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 
 	plan := nixplan.Parse(in.PlanText)
 
-	if plan.HeaderCount == 0 && (in.Cold || plan.Unclaimed > 0) {
-		return cannotEverJudge("nix printed no plan this gate recognizes", unreadableNix, health)
+	if plan.HeaderCount == 0 && in.Cold {
+		return cannotEverJudge("nix printed no plan this gate recognizes", UnreadableNix, health)
 	}
-	if plan.HeaderCount == 0 {
+	if len(plan.Unread) > 0 {
+		res := cannotEverJudge("nix printed a plan this gate cannot fully read", UnreadableNix, health)
+		res.Stderr = append(plan.Unread[:min(len(plan.Unread), 15)], res.Stderr...)
+		return res
+	}
+	evalBuilds := policy.SortedPnames(slices.Concat(plan.EvalBuilds, in.BuiltEarlier))
+	if plan.HeaderCount == 0 && len(evalBuilds) == 0 {
 		// Both lines belong on stdout (Summary), never Stderr.
 		detail := "   (this is NOT substituter health"
 		if in.NixpkgsAgeDays != nil {
@@ -177,8 +190,8 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	}
 
 	hasUnknown := plan.UnknownCount > 0
-	if plan.BuildCount == 0 && plan.FetchCount == 0 && !hasUnknown {
-		res := cannotEverJudge("plan headers present but no records were recognized", unreadableNix, health)
+	if plan.HeaderCount > 0 && plan.BuildCount == 0 && plan.FetchCount == 0 && !hasUnknown {
+		res := cannotEverJudge("plan headers present but no records were recognized", UnreadableNix, health)
 		res.Stderr = append(planExcerpt(in.PlanText, 15), res.Stderr...)
 		return res
 	}
@@ -193,14 +206,11 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		return Result{Verdict: Violation, Reason: "nix does not know how to build these paths", Stderr: lines, Health: health}
 	}
 
-	buildDrvs := plan.BuildDrvs()
-	bootstrap := false
-	for _, r := range plan.Records {
-		if r.Section == nixplan.Build && (strings.Contains(r.StorePath, "stage0-posix") || strings.Contains(r.StorePath, "bootstrap-tools")) {
-			bootstrap = true
-			break
-		}
-	}
+	// What evaluation built is as local as what a switch still has to build.
+	buildDrvs := policy.SortedPnames(slices.Concat(plan.BuildDrvs(), evalBuilds))
+	bootstrap := slices.ContainsFunc(buildDrvs, func(drv string) bool {
+		return strings.Contains(drv, "stage0-posix") || strings.Contains(drv, "bootstrap-tools")
+	})
 	if len(buildDrvs) > maxBuilds || bootstrap {
 		if len(unused) > 0 {
 			return ignoredSubstituters(fmt.Sprintf("%d derivations to build", len(buildDrvs)), unused, health)
@@ -221,18 +231,23 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	}
 	derivs, err := classify.Parse(docs...)
 	if err != nil {
-		return cannotEverJudge("nix derivation show output did not decode: "+err.Error(), unreadableNix, health)
+		return cannotEverJudge("nix derivation show output did not decode: "+err.Error(), UnreadableNix, health)
 	}
-	rows := classify.Classify(derivs)
+	// Which output evaluation wanted of a build is not known.
+	rows := classify.Classify(derivs, evalBuilds...)
 	if len(rows) != len(buildDrvs) {
 		return cannotEverJudge(fmt.Sprintf(
 			"classified %d of %d build derivations - nix derivation show schema drift? Cannot judge an unexamined plan.",
-			len(rows), len(buildDrvs)), unreadableNix, health)
+			len(rows), len(buildDrvs)), UnreadableNix, health)
 	}
 
 	var localCount, fodCount int
 	var unprobeable []classify.Row
 	var toProbe []probe.Candidate
+	during := map[string]bool{}
+	for _, drv := range evalBuilds {
+		during[path.Base(drv)] = true
+	}
 	trivialSet := map[string]bool{}
 	for _, r := range rows {
 		switch r.Kind {
@@ -280,6 +295,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	// Nix would have fetched what a cache it uses has. So it does not use this
 	// one, or the path has only just arrived there.
 	servedCount := 0
+	served := map[string]bool{}
 	var unserved []probe.Result
 	var unusable, unusableSubs []string
 	for _, r := range results {
@@ -288,6 +304,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			continue
 		}
 		servedCount++
+		served[r.Drv] = true
 		if subs := nixconf.Without(r.Subs, config.Substituters); configKnown && !sources.FlakeUnknown && len(subs) > 0 {
 			unusable = append(unusable, policy.PnameOf(strings.TrimSuffix(path.Base(r.Drv), ".drv")))
 			unusableSubs = append(unusableSubs, subs...)
@@ -314,11 +331,21 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	case sources.NoSigCheck != "":
 		stderrLines = append(stderrLines, "-- flake-gate: signatures were not checked, because "+sources.NoSigCheck+".")
 	default:
-		fetched := probeClient.CheckFetched(ctx, plan.FetchPaths(), config.Substituters, config.Keys)
+		// Built although a cache has it: that may be why.
+		var built []string
+		for _, c := range toProbe {
+			if during[c.Drv] && served[c.Drv] {
+				for _, o := range c.Outs {
+					built = append(built, "/nix/store/"+o)
+				}
+			}
+		}
+		fetched := probeClient.CheckFetched(ctx, slices.Concat(plan.FetchPaths(), built), config.Substituters, config.Keys)
 		if len(fetched.Refused) > 0 {
 			return judgeRefused(fetched.Refused, health)
 		}
-		if missing := fetched.Unconfirmed; len(missing) > 0 {
+		missing := slices.DeleteFunc(fetched.Unconfirmed, func(p string) bool { return slices.Contains(built, p) })
+		if len(missing) > 0 {
 			if in.Cold && sources.Untrusted {
 				// A store of its own does not go through the daemon. A switch does.
 				if denied := onlyFrom(ctx, probeClient, missing, up); len(denied) > 0 {
@@ -345,7 +372,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			configArtifacts++
 			continue
 		}
-		if hint, blocked := policy.MatchBlock(in.Policy.Block, pname); blocked {
+		if hint, blocked := policy.MatchBlock(in.Policy.Block, fullname); blocked {
 			violations++
 			pendingViolations = append(pendingViolations, ViolationRow{Pname: pname, Drv: u.Drv, Out: u.Out, System: u.System, Kind: "blocked", Hint: hint})
 			continue
@@ -400,6 +427,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	}
 	for i := range pendingViolations {
 		v := &pendingViolations[i]
+		v.DuringEval = during[v.Drv]
 		verdict := hydraClient.Verdict(ctx, v.Pname, v.Drv, v.Out, v.System)
 		v.HydraClass, v.HydraDetail = string(verdict.Class), verdict.Detail
 		if v.Kind == "blocked" {
@@ -438,6 +466,17 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		res.Permanent = outagePermanent
 		return res
 	}
+
+	unsettled := map[string]bool{}
+	for _, v := range allViolations {
+		unsettled[v.Drv] = true
+	}
+	for _, u := range unserved {
+		if u.System == "i686-linux" { // counts towards the cap
+			unsettled[u.Drv] = true
+		}
+	}
+	settled := slices.DeleteFunc(evalBuilds, func(drv string) bool { return unsettled[path.Base(drv)] })
 
 	trivialUnique := policy.SortedPnames(trivialNames)
 	toleratedUnique := policy.SortedPnames(toleratedNames)
@@ -485,12 +524,14 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		},
 		MeasuredUnserved: policy.SortedPnames(measuredUnserved),
 		NotMeasured:      notMeasured,
+		Settled:          settled,
 	}
 }
 
 const (
-	retryAdvice   = "re-run once every substituter answers (probe: curl -sI <substituter>/nix-cache-info)."
-	unreadableNix = "this gate cannot read this nix's output - update flake-gate, or run it with an older nix."
+	retryAdvice = "re-run once every substituter answers (probe: curl -sI <substituter>/nix-cache-info)."
+	// UnreadableNix is the advice when no re-run can help.
+	UnreadableNix = "this gate cannot read this nix's output - update flake-gate, or run it with an older nix."
 )
 
 func cannotJudge(reason string, evidence []string, health []probe.Health) Result {
@@ -521,7 +562,7 @@ func judgeRefused(refused []probe.Refused, health []probe.Health) Result {
 		from = append(from, fmt.Sprintf("%s (signed by %s)", r.Sub, r.Signers))
 		unsure = unsure && r.Unsure
 	}
-	reason := fmt.Sprintf("nix trusts no key of %s, and would compile the %d path(s) it plans to fetch from there: %s",
+	reason := fmt.Sprintf("nix trusts no key of %s, and compiles the %d path(s) it could fetch from there: %s",
 		strings.Join(policy.SortedPnames(from), ", "), len(refused), refusedNames(refused))
 	if unsure {
 		return cannotJudge(reason+". Another cache did not answer", nil, health)
@@ -620,6 +661,7 @@ func blockedLines(v ViolationRow) []string {
 	if v.Hint != "" {
 		lines = append(lines, "   expected from: "+v.Hint)
 	}
+	lines = append(lines, evalLine(v)...)
 	return append(lines, "   output: "+v.Out, fmt.Sprintf("   hydra: %s - %s", v.HydraClass, v.HydraDetail))
 }
 
@@ -628,12 +670,19 @@ func newViolationLines(v ViolationRow, baselineNote string) []string {
 	if v.System != "" {
 		sysSuffix = "; " + v.System
 	}
-	return []string{
+	lines := append([]string{
 		fmt.Sprintf("!! VIOLATION: %s is a NEW unserved local build (%s%s)", v.Pname, baselineNote, sysSuffix),
 		"   no configured substituter serves it.",
-		"   output: " + v.Out,
-		fmt.Sprintf("   hydra: %s - %s", v.HydraClass, v.HydraDetail),
+	}, evalLine(v)...)
+	return append(lines, "   output: "+v.Out, fmt.Sprintf("   hydra: %s - %s", v.HydraClass, v.HydraDetail))
+}
+
+// evalLine explains a build that is not in nix's own plan.
+func evalLine(v ViolationRow) []string {
+	if !v.DuringEval {
+		return nil
 	}
+	return []string{"   nix built it already, to evaluate your configuration, so its plan does not list it."}
 }
 
 // nextHint is only printed after a NEW violation - the baseline is for

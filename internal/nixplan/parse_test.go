@@ -2,6 +2,7 @@ package nixplan
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -97,6 +98,26 @@ func TestParse_WarningsInterleaved(t *testing.T) {
 	}
 	if p.FetchCount != 1 {
 		t.Fatalf("FetchCount = %d, want 1", p.FetchCount)
+	}
+	if want := []string{"these 2 derivations will be built:", "  /nix/store/abcdefghijklmnopqrstuvwxyz012346-b.drv"}; !slices.Equal(p.Unread, want) {
+		t.Fatalf("Unread = %q, want %q", p.Unread, want)
+	}
+}
+
+// Captured from nix 2.35 with a flake that imports from three packages.
+func TestParse_BuildsOfEvaluation(t *testing.T) {
+	p := Parse(`building '/nix/store/6j5zh7w6p4xa01g41a7rcvr9k7qmmbbh-ifd-dep-1.0.drv'...
+building '/nix/store/i4dvbinccd2lkik5fh61pnjn3n5dndvs-ifd-real-1.0.drv' on 'ssh://builder'...
+copying path '/nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3' from 'https://cache.nixos.org'...
+this derivation will be built:
+  /nix/store/hkfsw7b37j5f4i1pnl1sv8zcix01847c-top.drv
+`)
+	want := []string{
+		"/nix/store/6j5zh7w6p4xa01g41a7rcvr9k7qmmbbh-ifd-dep-1.0.drv",
+		"/nix/store/i4dvbinccd2lkik5fh61pnjn3n5dndvs-ifd-real-1.0.drv",
+	}
+	if !slices.Equal(p.EvalBuilds, want) || p.BuildCount != 1 || len(p.Unread) != 0 {
+		t.Fatalf("got %+v", p)
 	}
 }
 

@@ -302,3 +302,59 @@ func TestClassify_OnlyTheOutputsThatAreNeeded(t *testing.T) {
 		t.Errorf("nothing says what is needed: Outs = %q, want all", got)
 	}
 }
+
+// What evaluation wanted is in no derivation, so it could be any output.
+func TestClassify_WholeIsNotNarrowed(t *testing.T) {
+	derivs, err := Parse([]byte(`{"version":4,"derivations":{
+		"0-lib.drv":{"outputs":{"out":{"path":"0-lib"},"dev":{"path":"0-lib-dev"}}},
+		"1-app.drv":{"outputs":{"out":{"path":"1-app"}},"inputs":{"drvs":{"0-lib.drv":{"outputs":["out"]}}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Classify(derivs)[0].Outs; !slices.Equal(got, []string{"0-lib"}) {
+		t.Errorf("Outs = %v, want only the one app needs", got)
+	}
+	if got := Classify(derivs, "/nix/store/0-lib.drv")[0].Outs; !slices.Equal(got, []string{"0-lib", "0-lib-dev"}) {
+		t.Errorf("Outs = %v, want both", got)
+	}
+}
+
+func TestReach(t *testing.T) {
+	derivs, err := Parse([]byte(`{"version":4,"derivations":{
+		"0-tool.drv":{"outputs":{"out":{"path":"0-tool"}},"inputs":{"drvs":{"0-dep.drv":{"outputs":["out"]},"0-libc.drv":{"outputs":["out"]}}}},
+		"0-dep.drv":{"outputs":{"out":{"path":"0-dep"}}},
+		"0-libc.drv":{"outputs":{"out":{"path":"0-libc"}},"inputs":{"drvs":{"0-cc.drv":{"outputs":["out"]}}}},
+		"0-cc.drv":{"outputs":{"out":{"path":"0-cc"}}},
+		"0-src.drv":{"outputs":{"out":{"hash":"x","method":"flat"}},"inputs":{"drvs":{"0-dep.drv":{"outputs":["out"]}}}},
+		"1-src.drv":{"outputs":{"out":{"hash":"x","method":"flat"}},"inputs":{"drvs":{"0-dep.drv":{"outputs":["out"]}}}},
+		"2-src.drv":{"outputs":{"out":{"hash":"y","method":"flat"}},"inputs":{"drvs":{"0-dep.drv":{"outputs":["out"]}}}},
+		"1-tool.drv":{"outputs":{"out":{"path":"0-tool"}},"inputs":{"drvs":{"1-dep.drv":{"outputs":["out"]}}}},
+		"1-dep.drv":{"outputs":{"out":{"path":"0-dep"}}},
+		"2-tool.drv":{"outputs":{"out":{"path":"2-tool"}}},
+		"3-top.drv":{"outputs":{"out":{"path":"3-top"}},"inputs":{"drvs":{"0-dep.drv":{"outputs":["out"]}}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tool, dep, cc, src = "/nix/store/0-tool.drv", "/nix/store/0-dep.drv", "/nix/store/0-cc.drv", "/nix/store/0-src.drv"
+	built := []string{tool, dep, cc, src}
+	for what, c := range map[string]struct{ imported, planned, served, want []string }{
+		"imported, with what it was built with":      {imported: []string{tool}, want: []string{dep, tool}},
+		"another .drv with the same outputs":         {imported: []string{"/nix/store/1-tool.drv"}, want: []string{dep, tool}},
+		"another package of that name":               {imported: []string{"/nix/store/2-tool.drv"}},
+		"an input of what is still to be built":      {planned: []string{"/nix/store/3-top.drv"}, want: []string{dep}},
+		"a source, whose output has no path":         {imported: []string{src}, want: []string{dep, src}},
+		"another .drv for that source":               {imported: []string{"/nix/store/1-src.drv"}, want: []string{dep, src}},
+		"another source of that name":                {imported: []string{"/nix/store/2-src.drv"}},
+		"a cache has it by now":                      {imported: []string{tool}, served: []string{"0-tool.drv"}, want: []string{tool}},
+		"behind something that did not need a build": {imported: []string{"/nix/store/0-libc.drv"}},
+		"nothing": {},
+	} {
+		served := map[string]bool{}
+		for _, drv := range c.served {
+			served[drv] = true
+		}
+		if got := Reach(derivs, built, served, c.imported, c.planned); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %v, want %v", what, got, c.want)
+		}
+	}
+}

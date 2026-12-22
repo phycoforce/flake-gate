@@ -24,6 +24,9 @@ func newPatience(total time.Duration) *patience {
 // judge runs the gate, and again after an outage as long as patience lasts.
 // What no wait can fix is returned at once.
 func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Result) {
+	if opts.Built == nil {
+		opts.Built = evalBuilds{}
+	}
 	for {
 		code, res := executeGate(ctx, opts)
 		if res.Verdict != gate.CannotJudge || res.Permanent || p.left < p.pause {
