@@ -46,7 +46,7 @@ func TestHoldReason(t *testing.T) {
 			"blocked: bi - see the BLOCK hint in the run log",
 			"failed upstream on Hydra: a z - self-heals once nixos-unstable ships a fix, never re-baseline",
 			"Hydra pending: p - self-heals once Hydra finishes, never re-baseline",
-			"not in the baseline: n - no Hydra job of that name; look it up, and re-baseline if nothing builds it and it is cheap",
+			"not in the baseline: n - no Hydra job found; look it up, and re-baseline if nothing builds it and it is cheap",
 			"unserved: i - Hydra inconclusive, run task hydra-check before re-baselining",
 			"i686 over cap",
 		}, "; ")},

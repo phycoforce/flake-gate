@@ -28,7 +28,7 @@ Save this as `flake-gate.json` in your flake, with your host's name and any othe
 Then check the lock you have now:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.3.0 -- check --policy flake-gate.json --cold
+$ nix run github:phycoforce/flake-gate/v0.4.0 -- check --policy flake-gate.json --cold
 ```
 
 `--cold` plans against an empty store. Without it, a system you have already built has nothing left to judge.
@@ -36,7 +36,7 @@ $ nix run github:phycoforce/flake-gate/v0.3.0 -- check --policy flake-gate.json 
 The first run usually lists a few packages that no cache ever has, such as unfree ones. If you are fine with building those yourself, record them as your baseline:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.3.0 -- check --policy flake-gate.json --cold --write-baseline
+$ nix run github:phycoforce/flake-gate/v0.4.0 -- check --policy flake-gate.json --cold --write-baseline
 ```
 
 This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then on, so read it before you commit it. Packages that Hydra failed to build, or has not finished, are left out, because waiting fixes those.
@@ -44,7 +44,7 @@ This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then o
 ## Update inputs
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.3.0 -- update --policy flake-gate.json
+$ nix run github:phycoforce/flake-gate/v0.4.0 -- update --policy flake-gate.json
 ```
 
 Get `check` to pass on your current lock first. As long as it fails, every input is held for the same reason.
@@ -76,7 +76,7 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - id: update
-        run: nix run github:phycoforce/flake-gate/v0.3.0 -- update --ci --policy flake-gate.json
+        run: nix run github:phycoforce/flake-gate/v0.4.0 -- update --ci --policy flake-gate.json
       - if: steps.update.outputs.changed == 'true'
         run: |
           git config user.name 'github-actions[bot]'
@@ -97,7 +97,7 @@ A cache that does not answer only matters if something is missing that it might 
 ```nix
 # flake.nix
 inputs.flake-gate = {
-  url = "github:phycoforce/flake-gate/v0.3.0";
+  url = "github:phycoforce/flake-gate/v0.4.0";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -145,7 +145,7 @@ Only `toplevel` is required. An unknown setting is an error.
 | `ownCache` | none | Your CI's cache, ignored while measuring the baseline |
 | `maxBuilds` | `2000` | More builds than this look like an outage, not a lock problem |
 | `maxI686` | `25` | Unserved 32-bit builds to tolerate, `0` for none |
-| `hydra.url`, `hydra.jobset`, `hydra.maxLookups` | hydra.nixos.org, `nixos/unstable`, `10` | Where to ask why a package is missing. On a stable channel, set its jobset, for example `nixos/release-26.11`. |
+| `hydra.url`, `hydra.jobset`, `hydra.maxLookups` | hydra.nixos.org, `nixos/unstable`, `10` | Where to ask why a package is missing, and for how many packages per run. On a stable channel, set its jobset, for example `nixos/release-26.11`. |
 | `commands.*` | flake-gate's own | Commands the hints suggest, if you wrap them in a task runner |
 | `configArtifactRegex`, `kmodClosureRegex` | built in | Names of per-machine files that no cache can have |
 | `update.checks` | none | Your own tests (`name`, `run`, `ciOnly`). They run in the scratch copy. Files they regenerate are written back with the lock, so commit those too. |
@@ -159,9 +159,9 @@ For each violation it looks up that exact build on Hydra, so you know whether wa
 
 | | |
 | --- | --- |
-| `failed-upstream` | The build failed. Wait for a fix. |
-| `hydra-pending` | Queued, or built but not in the cache yet. Wait. |
-| `no-hydra-job` | Hydra has no job of that name. It may never build it (unfree packages), or know it by another name (`python3Packages.*`, `kdePackages.*`). Look it up before you add it to the baseline. |
+| `failed-upstream` | The build failed, or something it needs did. Wait for a fix. |
+| `hydra-pending` | Being built, or built but not in the cache yet. Wait. |
+| `no-hydra-job` | Hydra has no job for it, under this name or in the package sets it could belong to (`python314Packages.*`, `kdePackages.*` and so on), and no build log. It probably never builds it, for example because it is unfree. Look it up before you add it to the baseline. |
 | `inconclusive` | Hydra could not say |
 
 Exit codes, for both commands:

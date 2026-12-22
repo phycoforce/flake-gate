@@ -701,6 +701,8 @@ func TestRun_WriteBaselineLeavesOutWhatHydraFailedToBuild(t *testing.T) {
 	hydraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		job := r.URL.Query().Get("job")
 		switch {
+		case r.Method == http.MethodHead:
+			w.WriteHeader(404)
 		case strings.HasPrefix(r.URL.Path, "/build/"):
 			w.Write([]byte(`{"buildoutputs":{"out":{"path":"/nix/store/` + hash["broken-1.0"] + `-broken-1.0"}}}`))
 		case strings.Contains(job, "broken"):
@@ -803,6 +805,10 @@ func hydraSequenceServer(t *testing.T) (*httptest.Server, func() []string) {
 	var mu sync.Mutex
 	var seq []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead { // the log of the build
+			w.WriteHeader(404)
+			return
+		}
 		job := r.URL.Query().Get("job") // "nixpkgs.<pname>.<system>"
 		mu.Lock()
 		seq = append(seq, job)
@@ -850,9 +856,14 @@ func TestRun_ViolationsAndHydraBudgetAreInDeterministicPnameOrder(t *testing.T) 
 	}
 	// Budget is 2: only the first two in sorted order (aaa-pkg, mesa)
 	// actually reach the network; zzz-pkg's lookup must be skipped.
-	seq := seqFn()
+	var seq []string // the packages, each asked for under several names
+	for _, job := range seqFn() {
+		if p := strings.Split(job, "."); len(p) == 3 && !strings.Contains(p[1], "_") {
+			seq = append(seq, p[1])
+		}
+	}
 	if len(seq) != 2 {
-		t.Fatalf("got %d Hydra HTTP calls, want exactly 2 (budget): %v", len(seq), seq)
+		t.Fatalf("got %d packages looked up, want exactly 2 (budget): %v", len(seq), seq)
 	}
 	if !strings.Contains(seq[0], "aaa-pkg") || !strings.Contains(seq[1], "mesa") {
 		t.Fatalf("Hydra call order = %v, want aaa-pkg then mesa", seq)
@@ -894,7 +905,7 @@ func TestRun_NextHintMentionsFailedUpstreamJobsetDash(t *testing.T) {
 		t.Fatalf("Verdict = %d, want Violation: stderr=%v", res.Verdict, res.Stderr)
 	}
 	joined := strings.Join(res.Stderr, "\n")
-	if !strings.Contains(joined, "next: hold - it cannot build here either; self-heals once nixos-unstable ships a fixed eval") {
+	if !strings.Contains(joined, "next: hold - it is unlikely to build here either; self-heals once nixos-unstable ships a fixed eval") {
 		t.Fatalf("stderr = %s, missing the failed-upstream next-hint with the jobset dash-joined", joined)
 	}
 }
@@ -954,5 +965,39 @@ func TestRun_RealCapturedPlanMatchesBashVerdict(t *testing.T) {
 	want := ">> flake-gate: 0 fetched | 10 to build: 8 local-by-policy, 0 source-fetches, 0 cache-served, 2 config-artifacts, 0 trivial-builders, 0 i686-tolerated, 0 tolerated, 0 violations."
 	if res.Summary != want {
 		t.Fatalf("Summary mismatch:\n got:  %q\n want: %q", res.Summary, want)
+	}
+}
+
+// The lookup needs the derivation, not only the output: Hydra files the log
+// under it.
+func TestRun_AsksHydraForTheLogOfTheDerivation(t *testing.T) {
+	const name = "odd-tool-1.0"
+	plan := buildPlan(name)
+	key := path.Base(strings.TrimSpace(strings.Split(strings.TrimSpace(plan), "\n")[1]))
+	docs := [][]byte{[]byte(drvJSON(key, "", "", "", hash32("out"+name)+"-"+name))}
+	for _, writeBaseline := range []bool{false, true} {
+		var log string
+		hydraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				log = path.Base(r.URL.Path)
+				return
+			}
+			w.Write([]byte("[]"))
+		}))
+		res := Run(context.Background(), noopProbeClient(), &hydra.Client{BaseURL: hydraSrv.URL, Jobset: "nixos/unstable", MaxLookups: 10}, Input{
+			PlanText: plan, DerivationShowDocs: docs, WriteBaseline: writeBaseline,
+			Policy: testPolicy(t, []string{allUpServer(t, 404).URL}, 2000, 25),
+		})
+		hydraSrv.Close()
+		if want := strings.TrimSuffix(key, ".drv") + ".drv"; log != want {
+			t.Errorf("writeBaseline=%v: asked for the log of %q, want %q", writeBaseline, log, want)
+		}
+		rows := res.Violations
+		if writeBaseline {
+			rows = res.NotMeasured
+		}
+		if len(rows) != 1 || rows[0].HydraClass != string(hydra.FailedUpstream) {
+			t.Errorf("writeBaseline=%v: got %+v", writeBaseline, rows)
+		}
 	}
 }

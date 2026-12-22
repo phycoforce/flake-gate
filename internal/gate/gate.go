@@ -304,7 +304,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		}
 		if in.WriteBaseline { // measurement only - neither tolerated nor a violation
 			if !in.Baseline.Tolerates(pname) {
-				v := hydraClient.Verdict(ctx, pname, u.Out, u.System)
+				v := hydraClient.Verdict(ctx, pname, u.Drv, u.Out, u.System)
 				if v.Class == hydra.FailedUpstream || v.Class == hydra.Pending {
 					notMeasured = append(notMeasured, ViolationRow{
 						Pname: pname, Drv: u.Drv, Out: u.Out, System: u.System, Kind: "new", HydraClass: string(v.Class), HydraDetail: v.Detail,
@@ -338,7 +338,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	}
 	for i := range pendingViolations {
 		v := &pendingViolations[i]
-		verdict := hydraClient.Verdict(ctx, v.Pname, v.Out, v.System)
+		verdict := hydraClient.Verdict(ctx, v.Pname, v.Drv, v.Out, v.System)
 		v.HydraClass, v.HydraDetail = string(verdict.Class), verdict.Detail
 		if v.Kind == "blocked" {
 			stderrLines = append(stderrLines, blockedLines(*v)...)
@@ -557,7 +557,7 @@ func nextHint(class hydra.Class, jobset, writeBaseline string) string {
 	switch class {
 	case hydra.FailedUpstream:
 		jobsetDash := strings.Replace(jobset, "/", "-", 1)
-		return fmt.Sprintf("   next: hold - it cannot build here either; self-heals once %s ships a fixed eval. Never re-baseline it.", jobsetDash)
+		return fmt.Sprintf("   next: hold - it is unlikely to build here either; self-heals once %s ships a fixed eval. Never re-baseline it.", jobsetDash)
 	case hydra.Pending:
 		return "   next: hold - self-heals once Hydra finishes and the cache catches up. Never re-baseline it."
 	default:

@@ -56,7 +56,7 @@ func HoldReason(res gate.Result, pol policy.Policy) string {
 			case class == hydra.Pending:
 				p = "Hydra pending: " + p + " - self-heals once Hydra finishes, never re-baseline"
 			case class == hydra.NoJob:
-				p = "not in the baseline: " + p + " - no Hydra job of that name; look it up, and re-baseline if nothing builds it and it is cheap"
+				p = "not in the baseline: " + p + " - no Hydra job found; look it up, and re-baseline if nothing builds it and it is cheap"
 			default:
 				p = "unserved: " + p + " - Hydra inconclusive, run " + pol.Commands.HydraCheck + " before re-baselining"
 			}
