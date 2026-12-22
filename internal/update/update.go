@@ -2,14 +2,15 @@
 // survives, and a broken input holds back only itself.
 //
 // Batch first, the cheap path on a healthy day. When the batch fails, one
-// input at a time, then one retry of everything held: coupled inputs would
-// otherwise deadlock each other forever.
+// input at a time, then combinations of what is still held: inputs that need
+// each other would otherwise deadlock forever.
 package update
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/phycoforce/flake-gate/internal/nixplan"
 )
@@ -35,6 +36,9 @@ type Workspace interface {
 type Judgement struct {
 	Verdict nixplan.Verdict
 	Reason  string // why it is held, or why it cannot be judged
+	// FromCheck: one of the repo's own checks failed, not the gate. Those can
+	// fail by accident, a download for example, so they get a second chance.
+	FromCheck bool
 	// The rest is only set on CannotJudge.
 	Permanent bool     // no re-run will clear it
 	Down      []string // unreachable substituters
@@ -67,6 +71,8 @@ type Result struct {
 	CurrentFails string
 }
 
+const notFetched = "could not be fetched"
+
 // CurrentLock labels the judgement of the lock as it was before any bump.
 const CurrentLock = "current lock"
 
@@ -89,12 +95,19 @@ type run struct {
 	logf    func(format string, args ...any)
 	results map[string]Input
 	current string
+	before  map[string]string // pins of the lock everything started from
+	moved   []string          // inputs with a newer tip, in target order
+	failed  map[string]string // why a combination does not pass, by comboKey
 }
+
+// maxCombinations bounds the search among held inputs. It covers every
+// combination of four; each costs an evaluation.
+const maxCombinations = 15
 
 // Run updates targets. An error means the run itself broke; the workspace then
 // holds no usable result.
 func Run(ctx context.Context, ws Workspace, targets []string, logf func(format string, args ...any)) (Result, error) {
-	r := &run{ctx: ctx, ws: ws, logf: logf, results: map[string]Input{}}
+	r := &run{ctx: ctx, ws: ws, logf: logf, results: map[string]Input{}, failed: map[string]string{}}
 	for _, t := range targets {
 		r.results[t] = Input{Name: t, Status: Current}
 	}
@@ -114,8 +127,11 @@ func Run(ctx context.Context, ws Workspace, targets []string, logf func(format s
 	}
 	for _, t := range targets {
 		i := r.results[t]
-		if i.Status == Kept {
-			i.Rev = pins[t]
+		switch why, known := r.failed[r.comboKey([]string{t})]; {
+		case pins[t] != r.before[t]: // also one that a check locked again
+			i = Input{Name: t, Status: Kept, Rev: pins[t]}
+		case i.Status == Held && known:
+			i.Reason = why // on top of what was kept in the end
 		}
 		res.Inputs = append(res.Inputs, i)
 	}
@@ -123,8 +139,8 @@ func Run(ctx context.Context, ws Workspace, targets []string, logf func(format s
 }
 
 func (r *run) update(targets []string) (*Judgement, error) {
-	before, err := r.ws.Pins()
-	if err != nil {
+	var err error
+	if r.before, err = r.ws.Pins(); err != nil {
 		return nil, err
 	}
 	r.logf(">> flake-update: batch attempt (%d inputs)", len(targets))
@@ -137,13 +153,12 @@ func (r *run) update(targets []string) (*Judgement, error) {
 	if err != nil {
 		return nil, err
 	}
-	var moved []string
 	for _, t := range targets {
-		if pins[t] != before[t] {
-			moved = append(moved, t)
+		if pins[t] != r.before[t] {
+			r.moved = append(r.moved, t)
 		}
 	}
-	if len(moved) == 0 {
+	if len(r.moved) == 0 {
 		r.logf(">> flake-update: every requested input is already at its tip; nothing to verify.")
 		return nil, r.ws.Restore()
 	}
@@ -156,41 +171,63 @@ func (r *run) update(targets []string) (*Judgement, error) {
 	case nixplan.CannotJudge:
 		return &j, nil
 	case nixplan.Pass:
-		return nil, r.keep(moved)
+		return nil, r.keep(r.moved)
+	}
+	if !j.FromCheck {
+		r.failed[r.comboKey(r.moved)] = j.Reason
 	}
 
-	r.logf(">> flake-update: batch gate failed - bisecting %d moved inputs", len(moved))
-	var held []string
-	for _, name := range moved {
-		stop, err := r.tryOne(name)
-		if stop != nil || err != nil {
+	r.logf(">> flake-update: batch gate failed - bisecting %d moved inputs", len(r.moved))
+	for _, name := range r.moved {
+		if stop, err := r.tryOne(name); stop != nil || err != nil {
 			return stop, err
 		}
-		if r.results[name].Status == Held {
-			held = append(held, name)
-		}
 	}
-	if len(held) > 1 {
-		if err := r.retryTogether(held); err != nil {
+	if len(r.with(Held)) == len(r.moved) {
+		// Each input was judged on top of the current lock. If that fails by
+		// itself, the reasons blame the wrong thing, and so would a search.
+		j, err := r.judge(CurrentLock)
+		if err != nil {
 			return nil, err
 		}
+		if err := r.ws.Restore(); err != nil { // checks write files
+			return nil, err
+		}
+		if j.Verdict == nixplan.Violation {
+			r.current = j.Reason
+			return nil, nil
+		}
 	}
-	if len(held) < len(moved) || r.results[held[0]].Status != Held {
-		return nil, nil
+	return nil, r.combine()
+}
+
+// with lists the moved inputs of one status.
+func (r *run) with(s Status) []string {
+	var out []string
+	for _, m := range r.moved {
+		if r.results[m].Status == s {
+			out = append(out, m)
+		}
 	}
-	// Each input was judged on top of the current lock. If that fails by
-	// itself, the reasons above blame the wrong thing.
-	j, err = r.judge(CurrentLock)
-	if err == nil && j.Verdict == nixplan.Violation {
-		r.current = j.Reason
-	}
-	return nil, err
+	return out
+}
+
+// comboKey names a candidate by everything it has at a new tip: what was kept
+// so far, and these.
+func (r *run) comboKey(names []string) string {
+	all := append(r.with(Kept), names...)
+	slices.Sort(all)
+	return join(slices.Compact(all))
 }
 
 // tryOne judges a single input on top of the last good state.
 func (r *run) tryOne(name string) (*Judgement, error) {
 	if err := r.ws.Restore(); err != nil {
 		return nil, err
+	}
+	if why, known := r.failed[r.comboKey([]string{name})]; known {
+		r.logf(">> flake-update: %s: everything else was kept, so this is the failed batch again - see gate [batch] above", name)
+		return nil, r.hold(name, why)
 	}
 	good, err := r.ws.Pins()
 	if err != nil {
@@ -201,7 +238,7 @@ func (r *run) tryOne(name string) (*Judgement, error) {
 	} else if r.ctx.Err() != nil {
 		return nil, r.ctx.Err()
 	} else if err != nil {
-		return nil, r.hold(name, "fetch/rate-limit while re-resolving")
+		return nil, r.hold(name, notFetched)
 	}
 	pins, err := r.ws.Pins()
 	if err != nil {
@@ -220,26 +257,100 @@ func (r *run) tryOne(name string) (*Judgement, error) {
 	case nixplan.Pass:
 		return nil, r.keep([]string{name})
 	}
+	r.failed[r.comboKey([]string{name})] = j.Reason
 	return nil, r.hold(name, j.Reason)
 }
 
-// retryTogether tries the held inputs as one candidate. Anything short of a
-// pass leaves the individual holds standing: those were judged.
-func (r *run) retryTogether(held []string) error {
-	r.logf(">> flake-update: retrying held set as a group: %s", join(held))
-	if err := r.bump(held); r.ctx.Err() != nil {
-		return r.ctx.Err()
-	} else if err != nil {
-		return r.ws.Restore()
+// combine lets held inputs through that pass together, or that pass now that
+// another input was kept. Anything short of a pass leaves the holds standing:
+// those were judged.
+func (r *run) combine() error {
+	for tries := 0; ; {
+		// One that did not even fetch spoils every combination it is in.
+		held := slices.DeleteFunc(r.with(Held), func(n string) bool { return r.results[n].Reason == notFetched })
+		progress := false
+		for _, group := range combinations(held) {
+			key := r.comboKey(group)
+			if _, known := r.failed[key]; known {
+				continue
+			}
+			if tries == maxCombinations {
+				r.logf(">> flake-update: stopped after %d combinations of held inputs; untried ones may still pass together.", tries)
+				return nil
+			}
+			tries++
+			if len(group) == 1 {
+				r.logf(">> flake-update: trying %s again on top of what was kept", group[0])
+			} else {
+				r.logf(">> flake-update: trying held inputs together: %s", join(group))
+			}
+			j, err := r.tryGroup(group)
+			if err != nil {
+				return err
+			}
+			if j.Verdict == nixplan.CannotJudge {
+				return nil
+			}
+			if j.Verdict == nixplan.Pass {
+				progress = true
+				break
+			}
+			r.failed[key] = j.Reason
+		}
+		if !progress {
+			return nil
+		}
 	}
-	j, err := r.judge("held-group")
+}
+
+func (r *run) tryGroup(group []string) (Judgement, error) {
+	if err := r.bump(group); r.ctx.Err() != nil {
+		return Judgement{}, r.ctx.Err()
+	} else if err != nil {
+		return Judgement{Verdict: nixplan.CannotJudge}, r.ws.Restore()
+	}
+	j, err := r.judge("together: " + join(group))
 	if err != nil {
-		return err
+		return j, err
 	}
 	if j.Verdict != nixplan.Pass {
-		return r.ws.Restore()
+		return j, r.ws.Restore()
 	}
-	return r.keep(held)
+	return j, r.keep(group)
+}
+
+// combinations lists the non-empty subsets of names, likeliest first: all,
+// all but one (one broken input), single ones, pairs, then the rest.
+func combinations(names []string) [][]string {
+	n := len(names)
+	sizes := []int{n, n - 1, 1, 2}
+	for k := n - 2; k > 2; k-- {
+		sizes = append(sizes, k)
+	}
+	var out [][]string
+	seen := map[int]bool{}
+	for _, k := range sizes {
+		if k < 1 || k > n || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, choose(names, k)...)
+	}
+	return out
+}
+
+// choose lists the subsets of size k.
+func choose(names []string, k int) [][]string {
+	if k == 0 {
+		return [][]string{nil}
+	}
+	var out [][]string
+	for i := 0; i+k <= len(names); i++ {
+		for _, rest := range choose(names[i+1:], k-1) {
+			out = append(out, append([]string{names[i]}, rest...))
+		}
+	}
+	return out
 }
 
 func (r *run) bump(inputs []string) error { return r.ws.Bump(r.ctx, inputs) }
@@ -255,8 +366,15 @@ func (r *run) judge(label string) (Judgement, error) {
 }
 
 func (r *run) keep(names []string) error {
+	pins, err := r.ws.Pins()
+	if err != nil {
+		return err
+	}
 	for _, n := range names {
 		r.results[n] = Input{Name: n, Status: Kept}
+		if pins[n] == r.before[n] { // its tip moved back
+			r.results[n] = Input{Name: n, Status: Current}
+		}
 	}
 	return r.ws.Save()
 }

@@ -310,23 +310,13 @@ func (c *candidate) Bump(ctx context.Context, inputs []string) error {
 
 func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, error) {
 	fmt.Printf(">> gate [%s]: flake-gate\n", label)
-	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol})
-	j := update.Judgement{Verdict: res.Verdict}
-	switch res.Verdict {
-	case gate.CannotJudge:
-		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
-		for _, h := range res.Health {
-			if !h.Up {
-				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", h.Sub, h.Code))
-			}
-		}
-		return j, nil
-	case gate.Violation:
-		j.Reason = update.HoldReason(res, c.pol.Policy)
+	j := c.gate(ctx)
+	if j.Verdict != gate.Pass {
 		return j, nil
 	}
-	if label == update.CurrentLock {
-		return j, nil
+	judged, err := os.ReadFile(filepath.Join(c.Dir, "flake.lock"))
+	if err != nil {
+		return j, err
 	}
 	for _, check := range c.pol.Update.Checks {
 		if check.CIOnly && !c.ci {
@@ -340,8 +330,36 @@ func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, 
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		if err := cmd.Run(); err != nil {
-			return update.Judgement{Verdict: gate.Violation, Reason: check.Name + " failed"}, nil
+			return update.Judgement{Verdict: gate.Violation, Reason: check.Name + " failed", FromCheck: true}, nil
 		}
 	}
+	// A check that regenerates flake.nix can make nix lock an input again. What
+	// gets saved is that lock, so that is the one that has to pass.
+	after, err := os.ReadFile(filepath.Join(c.Dir, "flake.lock"))
+	if err != nil {
+		return j, err
+	}
+	if !bytes.Equal(judged, after) {
+		fmt.Printf(">> gate [%s]: flake-gate again, a check changed flake.lock\n", label)
+		return c.gate(ctx), nil
+	}
 	return j, nil
+}
+
+// gate runs flake-gate check on the candidate.
+func (c *candidate) gate(ctx context.Context) update.Judgement {
+	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol})
+	j := update.Judgement{Verdict: res.Verdict}
+	switch res.Verdict {
+	case gate.CannotJudge:
+		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
+		for _, h := range res.Health {
+			if !h.Up {
+				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", h.Sub, h.Code))
+			}
+		}
+	case gate.Violation:
+		j.Reason = update.HoldReason(res, c.pol.Policy)
+	}
+	return j
 }
