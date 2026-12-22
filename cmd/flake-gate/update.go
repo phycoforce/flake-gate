@@ -137,7 +137,7 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 		return 1, err
 	}
 	defer scratch.Close()
-	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait), probe: probe.Client{RetryPause: retryPause}}
+	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait), probe: probe.Client{RetryPause: retryPause}, built: evalBuilds{}}
 	pins, err := c.Pins()
 	if errors.Is(err, fs.ErrNotExist) {
 		return 1, errors.New("flake.lock is missing or not tracked by git - run: nix flake lock && git add flake.lock")
@@ -300,6 +300,7 @@ type candidate struct {
 	ci       bool
 	patience *patience
 	probe    probe.Client
+	built    evalBuilds
 }
 
 func (c *candidate) Pins() (map[string]string, error) {
@@ -394,24 +395,34 @@ func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, 
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		if err := cmd.Run(); err != nil {
+			if j.Verdict == gate.Violation { // what an earlier check wrote is the better reason
+				j.FromCheck = true
+				return j, nil
+			}
 			return update.Judgement{Verdict: gate.Violation, Reason: check.Name + " failed", FromCheck: true}, nil
 		}
+		// A check may regenerate files, or make nix lock an input again. That is
+		// what gets saved, so that is what has to pass. The next check may build
+		// what it imports, but may also complete it, so go on either way.
+		after, err := c.State()
+		if err != nil {
+			return j, err
+		}
+		if after == judged {
+			continue
+		}
+		judged = after
+		fmt.Printf(">> gate [%s]: flake-gate again, a check changed files\n", label)
+		if err := c.Staged(func() { j = c.gate(ctx, label) }); err != nil {
+			return j, err
+		}
 	}
-	// A check may regenerate files, or make nix lock an input again. That is
-	// what gets saved, so that is what has to pass.
-	if after, err := c.State(); err != nil || after == judged {
-		return j, err
-	}
-	if err := c.Stage(); err != nil {
-		return j, err
-	}
-	fmt.Printf(">> gate [%s]: flake-gate again, a check changed files\n", label)
-	return c.gate(ctx, label), nil
+	return j, nil
 }
 
 // gate runs flake-gate check on the candidate.
 func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
-	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol, Probe: &c.probe, CI: c.ci})
+	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol, Probe: &c.probe, Built: c.built, CI: c.ci})
 	j := update.Judgement{Verdict: res.Verdict}
 	if res.Refused != "" && label != update.CurrentLock {
 		// The other inputs may not need that cache.

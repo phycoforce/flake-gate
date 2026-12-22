@@ -21,7 +21,7 @@ type HydraConfig struct {
 	MaxLookups *int   `json:"maxLookups"` // never nil once compiled
 }
 
-// BlockEntry is one never-tolerated pname prefix, with a hint naming the
+// BlockEntry is one never-tolerated name prefix, with a hint naming the
 // substituter expected to own it. Order matters: first-prefix-match wins.
 type BlockEntry struct {
 	Prefix string `json:"prefix"`
@@ -258,11 +258,11 @@ func PnameOf(drvBasenameNoExt string) string {
 	return pnameVersionStrip.ReplaceAllString(rest, "")
 }
 
-// MatchBlock finds the first BLOCK prefix pname matches. The hint is optional,
-// so only blocked says whether there was one.
-func MatchBlock(block []BlockEntry, pname string) (hint string, blocked bool) {
+// MatchBlock finds the first BLOCK prefix name matches, which has its version if
+// it is known. The hint is optional, so only blocked says whether there was one.
+func MatchBlock(block []BlockEntry, name string) (hint string, blocked bool) {
 	for _, b := range block {
-		if strings.HasPrefix(pname, b.Prefix) {
+		if strings.HasPrefix(name, b.Prefix) {
 			return b.Hint, true
 		}
 	}

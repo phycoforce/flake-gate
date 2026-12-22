@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -31,12 +32,21 @@ type Record struct {
 var (
 	// Singular/plural header variants, nix 2.34.8 wording. "don.t" is a
 	// wildcard so either apostrophe glyph matches.
-	reBuildHdr   = regexp.MustCompile(`^(these [0-9]+ derivations|this derivation) will be built:$`)
-	reFetchHdr   = regexp.MustCompile(`^(these [0-9]+ paths|this path) will be fetched \(`)
-	reCopyHdr    = regexp.MustCompile(`^(these [0-9]+ paths|this path) will be copied \(`)
-	reUnknownHdr = regexp.MustCompile(`^don.t know how to build these paths`)
-	reRecord     = regexp.MustCompile(`^  /nix/store/[0-9a-z]{32}-`)
-	reDownload   = regexp.MustCompile(`\([0-9.]+ [KMGT]iB download, [0-9.]+ [KMGT]iB unpacked\)`)
+	headers = []struct {
+		sec Section
+		re  *regexp.Regexp
+	}{
+		{Build, regexp.MustCompile(`^(?:these ([0-9]+) derivations|this derivation) will be built:$`)},
+		{Fetch, regexp.MustCompile(`^(?:these ([0-9]+) paths|this path) will be fetched \(`)},
+		{Copy, regexp.MustCompile(`^(?:these ([0-9]+) paths|this path) will be copied \(`)},
+		{Unknown, regexp.MustCompile(`^don.t know how to build these paths()`)},
+	}
+	rePlanLike = regexp.MustCompile(`^(?:these [0-9]+|this) (?:path|derivation)`)
+	reRecord   = regexp.MustCompile(`^  /nix/store/[0-9a-z]{32}-`)
+	reDownload = regexp.MustCompile(`\([0-9.]+ [KMGT]iB download, [0-9.]+ [KMGT]iB unpacked\)`)
+	// A dry run builds only what evaluation imports from. A remote builder is
+	// named after the path.
+	reEvalBuild = regexp.MustCompile(`^building '(/nix/store/[0-9a-z]{32}-[^']+\.drv)'`)
 
 	// NetErrorRe matches a transport failure,
 	// not a judgment about this lock - checked only when nix exited non-zero.
@@ -57,8 +67,13 @@ type Plan struct {
 	FetchCount   int
 	UnknownCount int
 	HeaderCount  int // any header line present; 0 means "empty plan"
-	Unclaimed    int // derivations listed outside every known section
 	Download     string
+	// EvalBuilds are derivations nix built to evaluate the flake (import from
+	// derivation). They are done by now, so no section lists them.
+	EvalBuilds []string
+	// Unread are the lines that show the plan was not fully understood: a path
+	// outside every known section, or a header that promised another number.
+	Unread []string
 }
 
 // Parse section-splits the plan: any
@@ -66,42 +81,62 @@ type Plan struct {
 // section, so interleaved warnings never corrupt the split.
 func Parse(planText string) Plan {
 	var p Plan
-	sec := Section("")
+	var sec Section
+	var header, above string
+	var promised, listed int
+	end := func() {
+		if sec != "" && sec != Unknown && listed != promised {
+			p.Unread = append(p.Unread, header)
+		}
+		sec = ""
+	}
 	sc := bufio.NewScanner(strings.NewReader(planText))
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+scan:
 	for sc.Scan() {
 		line := sc.Text()
-		switch {
-		case reBuildHdr.MatchString(line):
-			sec, p.HeaderCount = Build, p.HeaderCount+1
-			continue
-		case reFetchHdr.MatchString(line):
-			sec, p.HeaderCount = Fetch, p.HeaderCount+1
-			continue
-		case reCopyHdr.MatchString(line):
-			sec, p.HeaderCount = Copy, p.HeaderCount+1
-			continue
-		case reUnknownHdr.MatchString(line):
-			sec, p.HeaderCount = Unknown, p.HeaderCount+1
-			continue
+		for _, h := range headers {
+			m := h.re.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			end()
+			sec, header, promised, listed = h.sec, line, 1, 0
+			if m[1] != "" {
+				promised, _ = strconv.Atoi(m[1])
+			}
+			p.HeaderCount++
+			continue scan
 		}
-		if sec != "" && reRecord.MatchString(line) {
-			fields := strings.Fields(line)
-			p.Records = append(p.Records, Record{Section: sec, StorePath: fields[0]})
-			switch sec {
-			case Build:
-				p.BuildCount++
-			case Fetch:
-				p.FetchCount++
-			case Unknown:
-				p.UnknownCount++
+		switch isRecord := reRecord.MatchString(line); {
+		case isRecord && sec == "":
+			// Before the plan, it may be in a trace or a warning.
+			if p.HeaderCount > 0 || strings.HasSuffix(line, ".drv") || rePlanLike.MatchString(above) {
+				p.Unread = append(p.Unread, line)
+			}
+			continue
+		case !isRecord:
+			above = line
+			end()
+			if m := reEvalBuild.FindStringSubmatch(line); m != nil {
+				p.EvalBuilds = append(p.EvalBuilds, m[1])
 			}
 			continue
 		}
-		sec = ""
-		if reRecord.MatchString(line) && strings.HasSuffix(line, ".drv") {
-			p.Unclaimed++
+		listed++
+		p.Records = append(p.Records, Record{Section: sec, StorePath: strings.Fields(line)[0]})
+		switch sec {
+		case Build:
+			p.BuildCount++
+		case Fetch:
+			p.FetchCount++
+		case Unknown:
+			p.UnknownCount++
 		}
+	}
+	end()
+	if err := sc.Err(); err != nil {
+		p.Unread = append(p.Unread, err.Error())
 	}
 	if m := reDownload.FindString(planText); m != "" {
 		p.Download = m

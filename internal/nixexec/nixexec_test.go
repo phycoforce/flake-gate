@@ -11,7 +11,7 @@ import (
 
 func TestDryRunArgs_FlakeConfigIsOptIn(t *testing.T) {
 	got := strings.Join(dryRunArgs(DryRunOptions{Toplevel: ".#x"}), " ")
-	if want := "build .#x --dry-run --log-format raw --no-write-lock-file --option narinfo-cache-positive-ttl 3600 --option narinfo-cache-negative-ttl 0"; got != want {
+	if want := "build .#x --dry-run --no-write-lock-file --option narinfo-cache-positive-ttl 3600 --option narinfo-cache-negative-ttl 0 --log-format raw --option eval-cache false"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 	if args := dryRunArgs(DryRunOptions{Toplevel: ".#x", AcceptFlakeConfig: true}); !slices.Contains(args, "--accept-flake-config") {
@@ -26,8 +26,8 @@ func TestDryRunArgs_OverrideBeatsAcceptedFlakeConfig(t *testing.T) {
 		SubstitutersOverride: []string{"https://a", "https://b"},
 		ExtraArgs:            []string{"--override-input", "nixpkgs", "x"},
 	})
-	want := "build .#x --dry-run --accept-flake-config --log-format raw --no-write-lock-file --option narinfo-cache-positive-ttl 3600 --option narinfo-cache-negative-ttl 0 --store /tmp/s" +
-		" --option accept-flake-config false --option substituters https://a https://b --override-input nixpkgs x"
+	want := "build .#x --dry-run --accept-flake-config --no-write-lock-file --option narinfo-cache-positive-ttl 3600 --option narinfo-cache-negative-ttl 0 --store /tmp/s" +
+		" --option accept-flake-config false --option substituters https://a https://b --override-input nixpkgs x --log-format raw --option eval-cache false"
 	if got := strings.Join(args, " "); got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}

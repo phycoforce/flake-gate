@@ -400,10 +400,15 @@ func TestState_LeavesTheIndexAlone(t *testing.T) {
 	if got := status(t, s.Dir); got != was || !strings.Contains(got, "?? new") {
 		t.Errorf("status was\n%s\nis\n%s", was, got)
 	}
-	if err := s.Stage(); err != nil || strings.Contains(status(t, s.Dir), "?? new") {
-		t.Errorf("new is not staged: %v", err)
-	}
-	if again, _ := s.State(); again != after {
-		t.Error("staging changed the state")
+	err = s.Staged(func() {
+		if strings.Contains(status(t, s.Dir), "?? new") {
+			t.Error("new is not staged")
+		}
+		if again, _ := s.State(); again != after {
+			t.Error("staging changed the state")
+		}
+	})
+	if got := status(t, s.Dir); err != nil || got != was {
+		t.Errorf("%v: status was\n%s\nis\n%s", err, was, got)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,6 +88,11 @@ func parseCheckArgs(args []string, errOut io.Writer) (checkArgs, error) {
 		return checkArgs{}, err
 	}
 	a.Extra = fset.Args()
+	if slices.Contains(a.Extra, "--quiet") {
+		err := errors.New("remove --quiet: it hides what nix builds to evaluate")
+		fmt.Fprintln(errOut, "flake-gate:", err)
+		return checkArgs{}, err
+	}
 	return a, nil
 }
 
@@ -142,6 +148,8 @@ type executeOptions struct {
 	ExtraArgs     []string
 	// Probe is kept from one candidate to the next, for what it remembers.
 	Probe *probe.Client
+	// Built is kept for the same reason.
+	Built evalBuilds
 	// CI judges for the machine that switches later.
 	CI bool
 }
@@ -170,6 +178,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		defer cleanupCold(workdir)
 		if store == "" {
 			store = filepath.Join(workdir, "store")
+			opts.Built = nil // an empty store builds it all again
 		}
 	}
 
@@ -186,11 +195,12 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		substituters = subOverride
 	}
 
-	stderrText, rc, err := nixexec.DryRunPlan(ctx, nixexec.DryRunOptions{
+	dryRun := nixexec.DryRunOptions{
 		Dir: opts.Repo, Toplevel: opts.Policy.Toplevel, Store: store,
 		AcceptFlakeConfig:    opts.Policy.AcceptFlakeConfig,
 		SubstitutersOverride: subOverride, ExtraArgs: opts.ExtraArgs,
-	})
+	}
+	stderrText, rc, err := nixexec.DryRunPlan(ctx, dryRun)
 	if err != nil {
 		res := gate.Result{Verdict: gate.CannotJudge, Reason: "failed to run nix build --dry-run: " + err.Error()}
 		fmt.Fprintln(os.Stderr, "flake-gate:", res.Reason)
@@ -198,6 +208,35 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	}
 
 	plan := nixplan.Parse(stderrText)
+
+	if opts.Probe == nil {
+		opts.Probe = &probe.Client{RetryPause: retryPause}
+	}
+	if opts.Built == nil {
+		opts.Built = evalBuilds{}
+	}
+	earlier := opts.Built.open()
+	opts.Built.add(plan.EvalBuilds) // first, or a retry would not know of them
+	var builtEarlier []string
+	if rc == 0 && earlier {
+		builtEarlier, err = opts.Built.needed(ctx, dryRun, plan.BuildDrvs(), func(ask []probe.Candidate) map[string]bool {
+			has := map[string]bool{}
+			for _, r := range opts.Probe.Probe(ctx, ask, substituters) {
+				has[r.Drv] = r.Served
+			}
+			return has
+		})
+		if err != nil {
+			res := gate.Result{Verdict: gate.CannotJudge, Reason: "cannot tell whether this lock needs what nix built to evaluate the last one: " + err.Error(), Permanent: errors.Is(err, errSilent)}
+			next := "re-run it."
+			if res.Permanent {
+				next = gate.UnreadableNix
+			}
+			res.Stderr = []string{"?? flake-gate: " + res.Reason, "   nothing was judged; " + next}
+			fmt.Fprintln(os.Stderr, strings.Join(res.Stderr, "\n"))
+			return 2, res
+		}
+	}
 
 	baselinePath := opts.Policy.Baseline
 	if !filepath.IsAbs(baselinePath) {
@@ -234,8 +273,8 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			}
 			return s, ok
 		},
-		Elsewhere: opts.CI || inCI(),
-		Baseline:  baseline.Load(baselineText), Policy: pol,
+		Elsewhere: opts.CI || inCI(), BuiltEarlier: builtEarlier,
+		Baseline: baseline.Load(baselineText), Policy: pol,
 		NixpkgsAgeDays: agePtr, WriteBaseline: opts.WriteBaseline,
 		Cold: store != "", NoBaselineFile: noBaseline,
 	}
@@ -244,13 +283,12 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		maxLookups = math.MaxInt // what is not looked up would be tolerated for good
 		fmt.Fprintln(os.Stderr, "-- flake-gate: asking Hydra about every package no cache has. This can take a few minutes.")
 	}
-	if opts.Probe == nil {
-		opts.Probe = &probe.Client{RetryPause: retryPause}
-	}
 	result := gate.Run(ctx, opts.Probe, &hydra.Client{
 		BaseURL: opts.Policy.Hydra.URL, Jobset: opts.Policy.Hydra.Jobset, MaxLookups: maxLookups,
 		CheckCommand: opts.Policy.Commands.HydraCheck, RetryPause: retryPause,
 	}, in)
+
+	opts.Built.settle(result.Settled)
 
 	for _, l := range result.Stderr {
 		fmt.Fprintln(os.Stderr, l)
@@ -261,7 +299,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	// that final point (never on an early cannot-judge/violation return),
 	// so that's exactly the signal for "there is something to write".
 	// An empty plan measured nothing, so nothing is written.
-	if opts.WriteBaseline && result.Summary != "" && plan.HeaderCount > 0 {
+	if opts.WriteBaseline && result.Summary != "" && (plan.HeaderCount > 0 || result.Counts.Build > 0) {
 		rev, _ := lockfile.RootNixpkgsRev12(lockPath)
 		if err := writeBaselineFile(baselinePath, baselineText, result.MeasuredUnserved, opts.Policy, rev); err != nil {
 			fmt.Fprintln(os.Stderr, "flake-gate: writing baseline:", err)
@@ -355,6 +393,7 @@ type jsonViolation struct {
 	Hint        string `json:"hint"`
 	HydraClass  string `json:"hydraClass"`
 	HydraDetail string `json:"hydraDetail"`
+	DuringEval  bool   `json:"duringEval"` // built to evaluate the flake, so not in nix's plan
 }
 
 type jsonHealth struct {
@@ -398,7 +437,7 @@ func writeJSONResult(path string, exitCode int, result gate.Result) error {
 	for _, v := range result.Violations {
 		out.Violations = append(out.Violations, jsonViolation{
 			Pname: v.Pname, Drv: v.Drv, Out: v.Out, System: v.System, Kind: v.Kind,
-			Hint: v.Hint, HydraClass: v.HydraClass, HydraDetail: v.HydraDetail,
+			Hint: v.Hint, HydraClass: v.HydraClass, HydraDetail: v.HydraDetail, DuringEval: v.DuringEval,
 		})
 	}
 	for _, h := range result.Health {

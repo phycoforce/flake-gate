@@ -277,10 +277,19 @@ func (s *Scratch) State() (string, error) {
 	return s.stage("GIT_INDEX_FILE=" + index)
 }
 
-// Stage makes new files visible to nix, which only sees what git knows.
-func (s *Scratch) Stage() error {
-	_, err := s.stage()
-	return err
+// Staged runs f with new files visible to nix, which only sees what git knows.
+// The index is then as it was, for checks that look at git diff.
+func (s *Scratch) Staged(f func()) error {
+	index := filepath.Join(s.clone, ".git", "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		return err
+	}
+	if _, err := s.stage(); err != nil {
+		return err
+	}
+	f()
+	return os.WriteFile(index, before, 0o644)
 }
 
 func (s *Scratch) stage(env ...string) (string, error) {

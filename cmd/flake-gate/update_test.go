@@ -59,8 +59,17 @@ build*)
 		exit 1
 	fi
 	moved=$(sed -n '/"rev":"new"/s/.*"\([abc]\)-node".*/\1/p' flake.lock)
+	# With this input at "new", or this file, the flake imports from package d.
+	d=/nix/store/0000000000000000000000000000000d-pkg-d-1.0.drv
+	case "$*" in *-vvv*) echo "instantiated 'pkg-d-1.0' -> '$d'" >&2 ;; esac # imported or not
+	if [ -e imports.nix ] || { [ -n "$STUB_IMPORTS" ] && [ "${moved#*"$STUB_IMPORTS"}" != "$moved" ]; }; then
+		case "$*" in *-vvv*) echo "building of '$d^out': woken up" >&2 ;; esac
+		[ -e "$STUB_LOG.built" ] || echo "building '$d'..." >&2
+		touch "$STUB_LOG.built"
+	fi
 	[ -n "$moved" ] || exit 0
-	echo "these 9 derivations will be built:" >&2
+	set -- $moved
+	if [ $# = 1 ]; then echo "this derivation will be built:"; else echo "these $# derivations will be built:"; fi >&2
 	for i in $moved; do echo "  /nix/store/0000000000000000000000000000000$i-pkg-$i-1.0.drv" >&2; done
 	;;
 esac
@@ -163,6 +172,30 @@ func TestExecuteUpdate_KeepsGoodInputsAndHoldsTheBrokenOne(t *testing.T) {
 	for _, call := range strings.Split(strings.TrimSpace(slurp(r.log)), "\n") {
 		if dir, _, _ := strings.Cut(call, "|"); dir == r.repo {
 			t.Errorf("nix ran in the real repository: %s", call)
+		}
+	}
+}
+
+// Nix builds what the flake imports from while it evaluates the batch, and is
+// silent about it from then on.
+func TestExecuteUpdate_RemembersWhatNixBuiltToEvaluate(t *testing.T) {
+	for _, c := range []struct{ unserved, want string }{
+		{"d", "old new new"},
+		{"", "new new new"},
+	} {
+		r := newRig(t, c.unserved)
+		t.Setenv("STUB_IMPORTS", "a")
+		if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil {
+			t.Fatalf("code %d, err %v", code, err)
+		}
+		if got := r.state(t); got != c.want {
+			t.Errorf("unserved %q: lock = %s, want %s", c.unserved, got, c.want)
+		}
+		if got := slurp(filepath.Join(r.out, "commit-message.txt")); strings.Contains(got, "held: a (unserved: pkg-d") != (c.unserved == "d") {
+			t.Errorf("unserved %q: commit message\n%s", c.unserved, got)
+		}
+		if asked := strings.Contains(slurp(r.log), "-vvv"); asked != (c.unserved == "d") {
+			t.Errorf("unserved %q: evaluated a second time: %v", c.unserved, asked)
 		}
 	}
 }
@@ -549,6 +582,45 @@ func TestBump_WhatNixSaysDecides(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("%s: %v, want %q", says, err, want)
+		}
+	}
+}
+
+// The second check evaluates what the first one wrote, and so builds what that
+// imports before the lock is looked at again.
+func TestExecuteUpdate_JudgesBeforeTheNextCheckBuilds(t *testing.T) {
+	r := newRig(t, "d")
+	r.pol.Update.Checks = []policy.Check{
+		{Name: "codegen", Run: `if grep -q '"b-node".*new' flake.lock; then echo >imports.nix; else rm -f imports.nix; fi`},
+		{Name: "evaluate", Run: `nix build .#x --dry-run`},
+	}
+	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	if got := r.state(t); got != "new old new" {
+		t.Errorf("lock = %s, want b held: no cache has what the generated file imports", got)
+	}
+}
+
+// Generated in two steps, it only has to pass in the end.
+func TestExecuteUpdate_ALaterCheckMayCompleteTheFirst(t *testing.T) {
+	r := newRig(t, "z")
+	nix := filepath.Join(filepath.Dir(r.log), "nix")
+	stub := strings.Replace(slurp(nix), `[ -n "$moved" ] || exit 0`, `[ ! -e packages.nix ] || moved=$(cat packages.nix); [ -n "$moved" ] || exit 0`, 1)
+	if err := os.WriteFile(nix, []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The second one may also fail once by accident.
+	for _, two := range []string{"echo a >packages.nix", "[ -e '" + r.out + "/failed' ] || { touch '" + r.out + "/failed'; exit 1; }; echo a >packages.nix"} {
+		r.pol.Update.Checks = []policy.Check{{Name: "one", Run: "echo z >packages.nix"}, {Name: "two", Run: two}}
+		if err := os.WriteFile(filepath.Join(r.repo, "flake.lock"), []byte(stubLock), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code, err := r.run(t, updateArgs{}); code != 0 || err != nil {
+			t.Fatalf("code %d, err %v", code, err)
+		}
+		if got := r.state(t); got != "new new new" {
+			t.Errorf("%s: lock = %s, want everything kept", two, got)
 		}
 	}
 }

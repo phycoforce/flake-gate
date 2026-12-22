@@ -310,16 +310,39 @@ func TestRun_UnknownSectionIsViolation(t *testing.T) {
 }
 
 func TestRun_UnrecognizedPlanIsNeverAPass(t *testing.T) {
-	const drv = "  /nix/store/00000000000000000000000000000000-x.drv\n"
-	for name, in := range map[string]Input{
-		"header without records": {PlanText: "these 2 derivations will be built:\n  not-a-store-path\n"},
-		"reworded header":        {PlanText: "going to build 1 derivation:\n" + drv},
-		"nothing at all, cold":   {PlanText: "warning: dirty\n", Cold: true},
+	const (
+		name  = "00000000000000000000000000000000-x"
+		drv   = "  /nix/store/" + name + ".drv\n"
+		out   = "  /nix/store/" + name + "\n"
+		fetch = "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n" + out
+		build = "this derivation will be built:\n" + drv
+	)
+	for what, c := range map[string]struct {
+		plan string
+		cold bool
+		pass bool
+	}{
+		"complete":                        {plan: build + fetch, pass: true},
+		"complete, after a trace":         {plan: "trace: these files are used:\n" + out + build, pass: true},
+		"header without records":          {plan: "these 2 derivations will be built:\n  not-a-store-path\n"},
+		"reworded header":                 {plan: "going to build 1 derivation:\n" + drv},
+		"nothing at all, cold":            {plan: "warning: dirty\n", cold: true},
+		"the build header reworded":       {plan: "going to build 1 derivation:\n" + drv + fetch},
+		"the fetch header reworded":       {plan: build + "going to fetch 1 path:\n" + out},
+		"a header much like ours":         {plan: "this path will be downloaded:\n" + out + build},
+		"a shortened list":                {plan: "these 3 derivations will be built:\n" + drv + "  ... and 2 more\n"},
+		"a short list, then another":      {plan: "these 2 derivations will be built:\n" + drv + fetch},
+		"a short list at the end":         {plan: fetch + "these 2 derivations will be built:\n" + drv},
+		"a warning in the list":           {plan: "these 2 derivations will be built:\n" + drv + "warning: busy\n" + drv},
+		"a line longer than any plan has": {plan: build + strings.Repeat("x", 17<<20)},
 	} {
-		in.Policy = testPolicy(t, nil, 2000, 25)
-		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), in)
-		if res.Verdict != CannotJudge || !res.Permanent {
-			t.Errorf("%s: Verdict = %d, Permanent = %v, want a permanent CannotJudge", name, res.Verdict, res.Permanent)
+		// The baseline tolerates x, so only the plan itself can stand in the way.
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText: c.plan, Cold: c.cold, Policy: testPolicy(t, []string{allUpServer(t, 404).URL}, 2000, 25),
+			DerivationShowDocs: [][]byte{[]byte(drvJSON(name+".drv", "", "", "", name))}, Baseline: baseline.Load("x\n"),
+		})
+		if passed := res.Verdict == Pass; passed != c.pass || !passed && !(res.Verdict == CannotJudge && res.Permanent) {
+			t.Errorf("%s: Verdict = %d, Permanent = %v: %.300v", what, res.Verdict, res.Permanent, res.Stderr)
 		}
 	}
 }
@@ -723,7 +746,7 @@ func TestRun_WhatIsWrongWithTheFetchList(t *testing.T) {
 		says          string
 		policy        string
 	}{
-		"nobody signed it":                               {config: uses(has), want: CannotJudge, permanent: true, says: "nix trusts no key of " + has + " (signed by nobody), and would compile the 1 path(s) it plans to fetch from there: big-browser"},
+		"nobody signed it":                               {config: uses(has), want: CannotJudge, permanent: true, says: "nix trusts no key of " + has + " (signed by nobody), and compiles the 1 path(s) it could fetch from there: big-browser"},
 		"not a cache of the policy":                      {config: uses(empty, has), want: CannotJudge, permanent: true, says: "nix trusts no key of " + has},
 		"the cache dropped it":                           {config: uses(empty), want: Pass, says: "-- flake-gate: could not confirm 1 path(s) nix plans to fetch"},
 		"the daemon ignores us":                          {config: with(uses(has), func(s *nixconf.Sources) { s.Untrusted, s.Daemon = true, nixconf.Settings{"substituters": {empty}} }), want: CannotJudge, permanent: true, says: "the nix daemon does not let this user add caches", policy: has},
@@ -1120,5 +1143,115 @@ func TestRun_AsksHydraForTheLogOfTheDerivation(t *testing.T) {
 		if len(rows) != 1 || rows[0].HydraClass != string(hydra.FailedUpstream) {
 			t.Errorf("writeBaseline=%v: got %+v", writeBaseline, rows)
 		}
+	}
+}
+
+func TestRun_BlockPrefixMayNameAVersion(t *testing.T) {
+	for name, want := range map[string]Verdict{"some-app-42.1": Violation, "some-app-41.0": Pass} {
+		plan := buildPlan(name)
+		pol := testPolicy(t, []string{allUpServer(t, 404).URL}, 2000, 25)
+		pol.Block = []policy.BlockEntry{{Prefix: "some-app-42"}}
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText: plan, DerivationShowDocs: [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("o")+"-"+name))},
+			Policy: pol, Baseline: baseline.Load("some-app\n"),
+		})
+		if res.Verdict != want {
+			t.Errorf("%s: Verdict = %d, want %d: %v", name, res.Verdict, want, res.Stderr)
+		}
+	}
+}
+
+// What nix builds to evaluate is not in its plan, and not even mentioned once
+// another lock of the same run needed it.
+func TestRun_BuildsOfEvaluationCount(t *testing.T) {
+	key := hash32("e") + "-some-tool-1.0.drv"
+	now := "building '/nix/store/" + key + "'...\n"
+	for name, c := range map[string]struct {
+		plan     string
+		earlier  []string
+		cache    int
+		baseline string
+		block    string
+		system   string
+		want     Verdict
+		settled  bool
+	}{
+		"no cache has it":              {plan: now, cache: 404, want: Violation},
+		"built for an earlier lock":    {earlier: []string{"/nix/store/" + key}, cache: 404, want: Violation},
+		"both":                         {plan: now, earlier: []string{"/nix/store/" + key}, cache: 404, want: Violation},
+		"a cache has it by now":        {earlier: []string{"/nix/store/" + key}, cache: 200, want: Pass, settled: true},
+		"in the baseline":              {plan: now, cache: 404, baseline: "some-tool", want: Pass, settled: true},
+		"in the baseline, but blocked": {plan: now, cache: 404, baseline: "some-tool", block: "some-tool", want: Violation},
+		"32-bit, counts for the cap":   {plan: now, cache: 404, system: "i686-linux", want: Pass},
+	} {
+		pol := testPolicy(t, []string{allUpServer(t, c.cache).URL}, 2000, 25)
+		if c.block != "" {
+			pol.Block = []policy.BlockEntry{{Prefix: c.block}}
+		}
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText: c.plan, BuiltEarlier: c.earlier, Policy: pol,
+			DerivationShowDocs: [][]byte{[]byte(drvJSON(key, "", "", c.system, hash32("o")+"-some-tool-1.0"))},
+			Baseline:           baseline.Load(c.baseline),
+		})
+		if res.Verdict != c.want || res.Counts.Build != 1 || (len(res.Settled) == 1) != c.settled {
+			t.Errorf("%s: Verdict = %d, want %d; %d built, settled %v: %v", name, res.Verdict, c.want, res.Counts.Build, res.Settled, res.Stderr)
+		}
+		if said := strings.Contains(strings.Join(res.Stderr, "\n"), "to evaluate your configuration"); said != (c.want == Violation) {
+			t.Errorf("%s: explained = %v: %v", name, said, res.Stderr)
+		}
+	}
+}
+
+// Nix also builds what a cache has, if it is signed with an unknown key.
+func TestRun_WhyNixBuiltWhatACacheHas(t *testing.T) {
+	key := hash32("e") + "-some-tool-1.0.drv"
+	has, empty := allUpServer(t, 200).URL, allUpServer(t, 404).URL
+	for what, c := range map[string]struct {
+		uses []string
+		want Verdict
+		says string
+	}{
+		"nobody signed it":            {uses: []string{has}, want: CannotJudge, says: "nix trusts no key of " + has},
+		"nix does not use that cache": {uses: []string{empty}, want: Pass, says: "nix does not use " + has},
+	} {
+		res := Run(context.Background(), &probe.Client{RetryPause: 1}, stubHydraClient(), Input{
+			PlanText: "building '/nix/store/" + key + "'...\n", Policy: testPolicy(t, []string{has}, 2000, 25), Elsewhere: true,
+			DerivationShowDocs: [][]byte{[]byte(drvJSON(key, "", "", "", hash32("o")+"-some-tool-1.0"))},
+			NixConfig: func() (nixconf.Sources, bool) {
+				return nixconf.Sources{RequireSigs: true, Client: nixconf.Settings{"substituters": c.uses, "trusted-public-keys": {"k:x"}}}, true
+			},
+		})
+		joined := strings.Join(res.Stderr, "\n")
+		if res.Verdict != c.want || !strings.Contains(joined, c.says) || strings.Contains(joined, "could not confirm") {
+			t.Errorf("%s: Verdict = %d, want %d: %s", what, res.Verdict, c.want, joined)
+		}
+	}
+}
+
+func TestRun_BootstrapBuiltToEvaluate(t *testing.T) {
+	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+		PlanText: "building '/nix/store/" + hash32("b") + "-bootstrap-tools.drv'...\n", Policy: testPolicy(t, nil, 2000, 25),
+	})
+	if res.Verdict != CannotJudge || !strings.Contains(res.Reason, "bootstrap seeds") {
+		t.Errorf("Verdict = %d: %s", res.Verdict, res.Reason)
+	}
+}
+
+// The system uses one output, which a cache has. Evaluation wanted the other.
+func TestRun_EvaluationWantedAnotherOutput(t *testing.T) {
+	lib, app := hash32("lib")+"-lib-1.0", hash32("app")+"-app-1.0"
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cachetest.Answer(w, r, func(h string) bool { return h == hash32("out") || h == hash32("app") })
+	}))
+	defer cache.Close()
+	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+		PlanText: "building '/nix/store/" + lib + ".drv'...\nthis derivation will be built:\n  /nix/store/" + app + ".drv\n",
+		DerivationShowDocs: [][]byte{[]byte(`{"version":4,"derivations":{
+			"` + lib + `.drv":{"system":"x86_64-linux","outputs":{"out":{"path":"` + hash32("out") + `-lib-1.0"},"dev":{"path":"` + hash32("dev") + `-lib-1.0-dev"}}},
+			"` + app + `.drv":{"system":"x86_64-linux","outputs":{"out":{"path":"` + hash32("app") + `-app-1.0"}},"inputs":{"drvs":{"` + lib + `.drv":{"outputs":["out"]}}}}}}`)},
+		Policy: testPolicy(t, []string{cache.URL}, 2000, 25),
+	})
+	if res.Verdict != Violation || len(res.Violations) != 1 || !strings.HasSuffix(res.Violations[0].Out, "-dev") {
+		t.Errorf("Verdict = %d, want lib's dev output missing: %v", res.Verdict, res.Stderr)
 	}
 }
