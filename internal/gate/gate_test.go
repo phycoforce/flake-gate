@@ -257,17 +257,49 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
-func TestRun_CacheInfoDownOnZeroExitIsCannotJudge(t *testing.T) {
-	plan := "warning: unable to download 'https://dead.example/nix-cache-info': timeout\n" + buildPlan("foo")
-	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 0, Policy: testPolicy(t, nil, 2000, 25)})
-	if res.Verdict != CannotJudge {
-		t.Fatalf("Verdict = %d, want CannotJudge", res.Verdict)
+// A cache some machines cannot reach must not stop what never needed it.
+func TestRun_UnreachableCacheOnlyMattersIfSomethingIsMissing(t *testing.T) {
+	const warning = "warning: unable to download 'https://dead.example/nix-cache-info': Timeout was reached (28)\n"
+	plan := buildPlan("some-pkg-1.0")
+	docs := [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("outun")+"-some-pkg-1.0"))}
+	up, down := allUpServer(t, 200), downServer(t)
+	missing := allUpServer(t, 404)
+	unknown := "don't know how to build these paths:\n  /nix/store/00000000000000000000000000000000-gone\n"
+	for name, c := range map[string]struct {
+		subs []string
+		plan string
+		base string
+		wb   bool
+		want Verdict
+	}{
+		"another cache has it":            {[]string{up.URL, down.URL}, warning + plan, "", false, Pass},
+		"it is in the baseline":           {[]string{missing.URL, down.URL}, warning + plan, "some-pkg\n", false, Pass},
+		"only fetches":                    {[]string{up.URL, down.URL}, warning + "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n  /nix/store/00000000000000000000000000000000-x\n", "", false, Pass},
+		"nobody else has it":              {[]string{missing.URL, down.URL}, warning + plan, "", false, CannotJudge},
+		"missing, and the cache was back": {[]string{missing.URL}, warning + plan, "", false, CannotJudge},
+		"a path nix knows nothing about":  {[]string{up.URL, down.URL}, warning + unknown, "", false, CannotJudge},
+		"the same without an outage":      {[]string{up.URL}, unknown, "", false, Violation},
+		"measuring a baseline":            {[]string{missing.URL}, warning + plan, "", true, CannotJudge},
+	} {
+		docs := docs
+		if !strings.Contains(c.plan, "will be built") {
+			docs = nil
+		}
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText: c.plan, DerivationShowDocs: docs, Baseline: baseline.Load(c.base), WriteBaseline: c.wb, Policy: testPolicy(t, c.subs, 2000, 25),
+		})
+		if res.Verdict != c.want || res.Permanent {
+			t.Errorf("%s: Verdict = %d, want %d: %v", name, res.Verdict, c.want, res.Stderr)
+		}
+		if c.want == Pass && !strings.Contains(strings.Join(res.Stderr, "\n"), "passing with substituters down") {
+			t.Errorf("%s: passed without mentioning the outage: %v", name, res.Stderr)
+		}
 	}
 }
 
 func TestRun_UnknownSectionIsViolation(t *testing.T) {
 	plan := "don't know how to build these paths:\n  /nix/store/" + hash32("u") + "-foo\n"
-	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 0, Policy: testPolicy(t, nil, 2000, 25)})
+	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 0, Policy: testPolicy(t, []string{allUpServer(t, 404).URL}, 2000, 25)})
 	if res.Verdict != Violation {
 		t.Fatalf("Verdict = %d, want Violation", res.Verdict)
 	}
