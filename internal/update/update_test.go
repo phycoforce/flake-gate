@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
@@ -35,6 +36,9 @@ func newFake(inputs ...string) *fake {
 func (f *fake) Pins() (map[string]string, error) { return maps.Clone(f.cand), nil }
 
 func (f *fake) Bump(_ context.Context, inputs []string) error {
+	if !maps.Equal(f.cand, f.good) {
+		panic(fmt.Sprintf("bump %v on top of leftovers: %v, last good %v", inputs, f.cand, f.good))
+	}
 	f.calls = append(f.calls, "bump "+strings.Join(inputs, ","))
 	if f.bumpErr != nil {
 		if err := f.bumpErr(inputs); err != nil {
@@ -49,7 +53,11 @@ func (f *fake) Bump(_ context.Context, inputs []string) error {
 
 func (f *fake) Judge(_ context.Context, label string) (Judgement, error) {
 	f.calls = append(f.calls, "judge "+label)
-	return f.judge(label, f.cand), nil
+	j := f.judge(label, f.cand)
+	if label == CurrentLock || j.Verdict != nixplan.Pass {
+		f.cand["written by a check"] = label
+	}
+	return j, nil
 }
 
 func (f *fake) Save() error    { f.good = maps.Clone(f.cand); return nil }
@@ -126,26 +134,40 @@ func TestRun(t *testing.T) {
 			calls: "bump a,b,c; judge batch; bump b; judge b; bump c; judge c",
 		},
 		{
-			name:  "two broken inputs are retried once and stay held",
+			name:  "a broken input that moved alone is judged once",
+			setup: func(f *fake) { f.judge = refuses("b"); f.tips["a"], f.tips["c"] = "old", "old" },
+			want:  "a=current b=held(b is broken) c=current", good: "a:old b:old c:old",
+			calls: "bump a,b,c; judge batch; judge current lock",
+		},
+		{
+			// b was only ever judged next to a, and a is broken.
+			name:  "two broken inputs stay held",
 			setup: func(f *fake) { f.judge = refuses("a", "c") },
 			want:  "a=held(a is broken) b=kept@new c=held(c is broken)", good: "a:old b:new c:old",
-			calls: "bump a,b,c; judge batch; bump a; judge a; bump b; judge b; bump c; judge c; bump a,c; judge held-group",
+			calls: "bump a,b,c; judge batch; bump a; judge a; bump b; judge b; bump c; judge c; bump a; judge together: a",
 		},
 		{
-			name:  "a coupled pair passes together",
-			setup: func(f *fake) { f.judge = pair; f.tips["c"] = "old"; f.failFirst("batch") },
-			want:  "a=kept@new b=kept@new c=current", good: "a:new b:new c:old",
-		},
-		{
-			name:  "a coupled pair stays held with a third broken input",
+			name:  "a coupled pair passes although a third input is broken",
 			setup: func(f *fake) { f.judge = pair },
-			want:  "a=held(half a pair) b=held(half a pair) c=held(c is broken)", good: "a:old b:old c:old",
+			want:  "a=kept@new b=kept@new c=held(c is broken)", good: "a:new b:new c:old",
 		},
 		{
-			name: "an outage in the group retry keeps the holds",
+			name: "an input that needs a later one passes once that was kept",
 			setup: func(f *fake) {
 				f.judge = func(label string, cand map[string]string) Judgement {
-					if label == "held-group" {
+					if cand["a"] == "new" && cand["b"] == "old" {
+						return Judgement{Verdict: nixplan.Violation, Reason: "a needs the new b"}
+					}
+					return refuses("c")(label, cand)
+				}
+			},
+			want: "a=kept@new b=kept@new c=held(c is broken)", good: "a:new b:new c:old",
+		},
+		{
+			name: "an outage while combining keeps the holds",
+			setup: func(f *fake) {
+				f.judge = func(label string, cand map[string]string) Judgement {
+					if strings.HasPrefix(label, "together") {
 						return Judgement{Verdict: nixplan.CannotJudge, Reason: "down"}
 					}
 					return refuses("a", "b")(label, cand)
@@ -154,11 +176,11 @@ func TestRun(t *testing.T) {
 			want: "a=held(a is broken) b=held(b is broken) c=kept@new", good: "a:old b:old c:new",
 		},
 		{
-			name: "a rate limit in the group retry keeps the holds",
+			name: "a rate limit while combining keeps the holds",
 			setup: func(f *fake) {
 				f.judge = refuses("a", "b")
 				f.bumpErr = func(in []string) error {
-					if slices.Equal(in, []string{"a", "b"}) {
+					if len(f.calls) > 8 { // batch and bisect are through
 						return ErrRateLimited
 					}
 					return nil
@@ -177,7 +199,7 @@ func TestRun(t *testing.T) {
 					return nil
 				}
 			},
-			want: "a=held(fetch/rate-limit while re-resolving) b=kept@new c=held(c is broken)", good: "a:old b:new c:old",
+			want: "a=held(could not be fetched) b=kept@new c=held(c is broken)", good: "a:old b:new c:old",
 		},
 		{
 			name: "a tip that moved back during the bisect is current",
@@ -236,19 +258,58 @@ func TestRun_ReportsTheRevThatWasSaved(t *testing.T) {
 	}
 }
 
-// failFirst makes the first judgement with this label fail whatever it holds.
-func (f *fake) failFirst(label string) {
-	next, failed := f.judge, false
-	f.judge = func(l string, cand map[string]string) Judgement {
-		if l == label && !failed {
-			failed = true
-			return Judgement{Verdict: nixplan.Violation, Reason: "flaky"}
+// With a violation already in the current lock, every bump fails with it.
+func TestRun_AFailedCheckGetsASecondChance(t *testing.T) {
+	for name, inputs := range map[string][]string{"several": {"a", "b", "c"}, "one": {"a"}} {
+		for _, fromCheck := range []bool{true, false} {
+			f, first := newFake(inputs...), true
+			f.judge = func(string, map[string]string) Judgement {
+				if first {
+					first = false
+					return Judgement{Verdict: nixplan.Violation, Reason: "flake check failed", FromCheck: fromCheck}
+				}
+				return pass
+			}
+			res, err := Run(context.Background(), f, inputs, quiet)
+			if err != nil || (len(res.Held()) == 0) != fromCheck {
+				t.Errorf("%s, from a check %v: %s, err %v", name, fromCheck, outcome(res), err)
+			}
 		}
-		return next(l, cand)
 	}
 }
 
-// With a violation already in the current lock, every bump fails with it.
+// What a reader needs is why the input fails on the lock they get.
+func TestRun_ReasonFitsTheFinalLock(t *testing.T) {
+	f := newFake("a", "b", "c")
+	f.judge = func(label string, cand map[string]string) Judgement {
+		switch {
+		case cand["a"] == "new" && cand["b"] == "old":
+			return Judgement{Verdict: nixplan.Violation, Reason: "a needs the new b"}
+		case cand["a"] == "new":
+			return Judgement{Verdict: nixplan.Violation, Reason: "a is broken anyway"}
+		}
+		return refuses("c")(label, cand)
+	}
+	res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
+	if want := "a=held(a is broken anyway) b=kept@new c=held(c is broken)"; err != nil || outcome(res) != want {
+		t.Errorf("got  %s (%v)\nwant %s", outcome(res), err, want)
+	}
+}
+
+func TestRun_ATipThatMovedBackIsNotKept(t *testing.T) {
+	f := newFake("a", "b", "c")
+	f.judge = func(label string, cand map[string]string) Judgement {
+		if label == "c" {
+			f.tips["a"] = "old" // a is held by now, and tried again on top of c
+		}
+		return refuses("a", "b")(label, cand)
+	}
+	res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
+	if want := "a=current b=held(b is broken) c=kept@new"; err != nil || outcome(res) != want {
+		t.Errorf("got  %s (%v)\nwant %s\n%v", outcome(res), err, want, f.calls)
+	}
+}
+
 func TestRun_SaysWhenTheCurrentLockFailsToo(t *testing.T) {
 	always := func(bad bool) func(string, map[string]string) Judgement {
 		return func(label string, cand map[string]string) Judgement {
@@ -324,34 +385,201 @@ func TestRun_BatchThatDoesNotResolveIsAnError(t *testing.T) {
 // Ctrl-C kills nix, which then looks like a failed gate or bump. It must end
 // the run, never hold an input.
 func TestRun_InterruptIsNotAHold(t *testing.T) {
-	for _, at := range []string{"batch", "a", "b", "held-group", CurrentLock} {
+	for _, at := range []string{"batch", "a", "b", CurrentLock, "together: a b"} {
 		ctx, cancel := context.WithCancel(context.Background())
-		f := newFake("a", "b")
+		f := newFake("a", "b", "c")
 		f.judge = func(label string, cand map[string]string) Judgement {
 			if label == at {
 				cancel()
 			}
-			return refuses("a", "b")(label, cand)
+			return refuses("a", "b", "c")(label, cand)
 		}
-		if res, err := Run(ctx, f, []string{"a", "b"}, quiet); !errors.Is(err, context.Canceled) {
+		if res, err := Run(ctx, f, []string{"a", "b", "c"}, quiet); !errors.Is(err, context.Canceled) {
 			t.Errorf("judge %s: res %s, err %v, want context.Canceled", at, outcome(res), err)
 		}
 	}
-	for _, at := range [][]string{{"a"}, {"a", "b"}} {
+	for _, at := range [][]string{{"a"}, {"a", "b"}} { // bisecting, combining
 		ctx, cancel := context.WithCancel(context.Background())
-		f, seen := newFake("a", "b"), 0
-		f.judge = refuses("a", "b")
+		f := newFake("a", "b", "c")
+		f.judge = refuses("a", "b", "c")
 		f.bumpErr = func(in []string) error {
 			if slices.Equal(in, at) {
-				if seen++; len(at) == 1 || seen == 2 { // the second a,b is the group retry
-					cancel()
-					return errors.New("signal: killed")
-				}
+				cancel()
+				return errors.New("signal: killed")
 			}
 			return nil
 		}
-		if res, err := Run(ctx, f, []string{"a", "b"}, quiet); !errors.Is(err, context.Canceled) {
+		if res, err := Run(ctx, f, []string{"a", "b", "c"}, quiet); !errors.Is(err, context.Canceled) {
 			t.Errorf("bump %v: res %s, err %v, want context.Canceled", at, outcome(res), err)
 		}
+	}
+}
+
+// Random inputs, some broken, some needing others. Whatever the order, the
+// result must be the largest set that works, never more.
+func TestRun_KeepsEverythingThatCanPass(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for range 20000 {
+		all := []string{"a", "b", "c", "d", "e"}[:2+rnd.IntN(3)] // up to four
+		broken, needs := map[string]bool{}, map[string][]string{}
+		for _, i := range all {
+			broken[i] = rnd.IntN(4) == 0
+			for _, j := range all {
+				if i != j && rnd.IntN(4) == 0 {
+					needs[i] = append(needs[i], j)
+				}
+			}
+		}
+		works := func(cand map[string]string) bool {
+			for _, i := range all {
+				if cand[i] != "new" {
+					continue
+				}
+				if broken[i] || slices.ContainsFunc(needs[i], func(n string) bool { return cand[n] != "new" }) {
+					return false
+				}
+			}
+			return true
+		}
+		// Sets that work can be joined, so the best is all of them together.
+		best := map[string]bool{}
+		for bits := range 1 << len(all) {
+			cand := map[string]string{}
+			for k, i := range all {
+				cand[i] = map[bool]string{true: "new", false: "old"}[bits>>k&1 == 1]
+			}
+			if works(cand) {
+				for i, rev := range cand {
+					best[i] = best[i] || rev == "new"
+				}
+			}
+		}
+		f := newFake(all...)
+		judged := map[string]bool{}
+		f.judge = func(label string, cand map[string]string) Judgement {
+			if key := fmt.Sprint(cand); label != CurrentLock && judged[key] {
+				t.Fatalf("judged %v twice: %v", cand, f.calls)
+			} else {
+				judged[key] = true
+			}
+			if works(cand) {
+				return pass
+			}
+			return Judgement{Verdict: nixplan.Violation, Reason: "no"}
+		}
+		res, err := Run(context.Background(), f, all, quiet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range res.Inputs {
+			if (i.Status == Kept) != best[i.Name] || (f.good[i.Name] == "new") != best[i.Name] {
+				t.Fatalf("broken %v, needs %v:\n got  %s, saved %v\n want kept %v\n calls %v", broken, needs, outcome(res), f.good, best, f.calls)
+			}
+		}
+		if n := len(f.calls); n > 2+2*len(all)+1+2*maxCombinations {
+			t.Fatalf("%d calls for %d inputs", n, len(all))
+		}
+	}
+}
+
+// coupled passes a candidate only if each pair is at its tips together and
+// nothing broken is in it.
+func coupled(pairs [][2]string, broken ...string) func(string, map[string]string) Judgement {
+	return func(label string, cand map[string]string) Judgement {
+		for _, p := range pairs {
+			if cand[p[0]] != cand[p[1]] {
+				return Judgement{Verdict: nixplan.Violation, Reason: "half a pair"}
+			}
+		}
+		return refuses(broken...)(label, cand)
+	}
+}
+
+func TestRun_FindsEveryPairNextToTwoBrokenInputs(t *testing.T) {
+	all := []string{"a", "b", "c", "d", "e", "f"}
+	f := newFake(all...)
+	f.judge = coupled([][2]string{{"a", "d"}, {"b", "e"}}, "c", "f")
+	res, err := Run(context.Background(), f, all, quiet)
+	if want := "a=kept@new b=kept@new c=held(c is broken) d=kept@new e=kept@new f=held(f is broken)"; err != nil || outcome(res) != want {
+		t.Errorf("got  %s (%v)\nwant %s\n%v", outcome(res), err, want, f.calls)
+	}
+}
+
+func TestRun_AnUnfetchableInputDoesNotSpoilTheSearch(t *testing.T) {
+	f := newFake("a", "b", "c", "d")
+	f.judge = coupled([][2]string{{"b", "c"}}, "d")
+	f.bumpErr = func(in []string) error {
+		if len(in) < 4 && slices.Contains(in, "a") {
+			return errors.New("404")
+		}
+		return nil
+	}
+	res, err := Run(context.Background(), f, []string{"a", "b", "c", "d"}, quiet)
+	if want := "a=held(could not be fetched) b=kept@new c=kept@new d=held(d is broken)"; err != nil || outcome(res) != want {
+		t.Errorf("got  %s (%v)\nwant %s\n%v", outcome(res), err, want, f.calls)
+	}
+}
+
+func TestRun_AnOutageEndsTheSearch(t *testing.T) {
+	f := newFake("a", "b", "c")
+	f.judge = func(label string, cand map[string]string) Judgement {
+		if strings.HasPrefix(label, "together") {
+			return Judgement{Verdict: nixplan.CannotJudge, Reason: "down"}
+		}
+		return refuses("a", "b", "c")(label, cand)
+	}
+	res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
+	if err != nil || res.CannotJudge != nil || len(res.Held()) != 3 {
+		t.Fatalf("%s, CannotJudge %v, err %v", outcome(res), res.CannotJudge, err)
+	}
+	if n := strings.Count(strings.Join(f.calls, "\n"), "judge together"); n != 1 {
+		t.Errorf("tried %d combinations during an outage, want 1: %v", n, f.calls)
+	}
+}
+
+func TestRun_SearchIsBounded(t *testing.T) {
+	all := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	f := newFake(all...)
+	f.judge = refuses(all...)
+	var log []string
+	res, err := Run(context.Background(), f, all, func(format string, args ...any) { log = append(log, fmt.Sprintf(format, args...)) })
+	if err != nil || len(res.Held()) != len(all) {
+		t.Fatalf("%s, err %v", outcome(res), err)
+	}
+	tried := 0
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "judge together") {
+			tried++
+		}
+	}
+	if tried != maxCombinations || !strings.Contains(strings.Join(log, "\n"), "stopped after 15 combinations") {
+		t.Errorf("tried %d combinations, want %d and a note:\n%s", tried, maxCombinations, strings.Join(log, "\n"))
+	}
+}
+
+func TestRun_NoSearchWhenTheCurrentLockFails(t *testing.T) {
+	f := newFake("a", "b", "c")
+	f.judge = func(string, map[string]string) Judgement {
+		return Judgement{Verdict: nixplan.Violation, Reason: "old trouble"}
+	}
+	res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
+	if err != nil || res.CurrentFails == "" || slices.ContainsFunc(f.calls, func(c string) bool { return strings.HasPrefix(c, "judge together") }) {
+		t.Errorf("CurrentFails %q, err %v, calls %v", res.CurrentFails, err, f.calls)
+	}
+}
+
+func TestCombinations(t *testing.T) {
+	var got []string
+	for _, c := range combinations([]string{"a", "b", "c", "d"}) {
+		got = append(got, strings.Join(c, ""))
+	}
+	if want := "abcd abc abd acd bcd a b c d ab ac ad bc bd cd"; strings.Join(got, " ") != want {
+		t.Errorf("got  %v\nwant %s", got, want)
+	}
+	if n := len(combinations(nil)); n != 0 {
+		t.Errorf("%d combinations of nothing", n)
+	}
+	if n := len(combinations([]string{"a", "b", "c", "d", "e", "f"})); n != 63 {
+		t.Errorf("%d combinations of six, want all 63", n)
 	}
 }

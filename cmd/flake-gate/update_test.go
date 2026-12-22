@@ -228,6 +228,47 @@ func TestExecuteUpdate_FailedBuildKeepsTheOldLock(t *testing.T) {
 	}
 }
 
+// b is refused. A check then makes nix lock b again, behind the gate's back.
+func TestExecuteUpdate_ALockChangedByACheckIsJudgedAgain(t *testing.T) {
+	r := newRig(t, "b")
+	r.pol.Update.Checks = []policy.Check{{
+		Name: "relocks", Run: `if grep -q '"c-node".*new' flake.lock; then sed -i '/"b-node"/s/"old"/"new"/' flake.lock; fi`,
+	}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	if got := r.state(t); got != "new old old" {
+		t.Errorf("lock = %s, want neither b nor c, which drags b in", got)
+	}
+}
+
+func TestExecuteUpdate_ACheckMayFailOnceByAccident(t *testing.T) {
+	r := newRig(t)
+	flag := filepath.Join(t.TempDir(), "flag")
+	r.pol.Update.Checks = []policy.Check{{Name: "flaky", Run: "[ -e " + flag + " ] || { touch " + flag + "; false; }"}}
+	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil || r.state(t) != "new new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+func TestExecuteUpdate_ACheckThatFailsOnTheCurrentLockToo(t *testing.T) {
+	r := newRig(t)
+	runs := filepath.Join(t.TempDir(), "runs")
+	r.pol.Update.Checks = []policy.Check{{Name: "lint", Run: "echo >>" + runs + "; echo junk >flake.nix; false"}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "old old old" {
+		t.Fatalf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "The current lock fails the same check, so these holds may not be the inputs' fault: lint failed") {
+		t.Errorf("summary:\n%s", got)
+	}
+	if n := strings.Count(slurp(runs), "\n"); n > 5 { // batch, a, b, c, current lock
+		t.Errorf("the check ran %d times", n)
+	}
+	if got := slurp(filepath.Join(r.repo, "flake.nix")); got != "generated for old old old\n" {
+		t.Errorf("flake.nix = %q", got)
+	}
+}
+
 // Kept inputs do not mean a new lock: a tip can move back.
 func TestExecuteUpdate_UnchangedLockIsNotAChange(t *testing.T) {
 	r := newRig(t)
