@@ -1,0 +1,7 @@
+{
+  "toplevel": ".#default",
+  "substituters": ["https://cache.nixos.org"],
+  "baseline": "baseline.txt",
+  "block": [{ "prefix": "test-blocked", "hint": "the block list" }],
+  "hydra": { "url": "http://127.0.0.1:1" }
+}

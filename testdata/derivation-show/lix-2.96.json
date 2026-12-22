@@ -1,0 +1,139 @@
+{
+  "/nix/store/0lhxx914nd3j4f1wv1q498arci22c6sx-fx-local.drv": {
+    "name": "fx-local",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "path": "/nix/store/bd0p2ra0a93q6ad0y2xy629ik4gmpppa-fx-local"
+      }
+    },
+    "env": {
+      "allowSubstitutes": "",
+      "buildCommand": "echo hi > $out",
+      "preferLocalBuild": "1",
+      "stdenv": "/nix/store/7qs9n9gnyilysrqz5szmvk5837v5j41d-stdenv-linux-no-cc"
+    }
+  },
+  "/nix/store/3rxas6j4x80hbi1z9jcb7m459ckflxlk-fx-multi-1.0.drv": {
+    "name": "fx-multi-1.0",
+    "system": "x86_64-linux",
+    "outputs": {
+      "dev": {
+        "path": "/nix/store/jgrv41vm7z5fbkp0zpjr6k5ihn28yiyv-fx-multi-1.0-dev"
+      },
+      "out": {
+        "path": "/nix/store/lrqvajxz097l4wqdnigv3wjc0fcxiw61-fx-multi-1.0"
+      }
+    },
+    "env": {
+      "src": "/nix/store/mm9v3d1i7qwwmh2aipygsq7n2jwcpk1z-src",
+      "stdenv": "/nix/store/g0h36d9yyqhniv9g9h6wawb6ykgg88kr-stdenv-linux"
+    }
+  },
+  "/nix/store/5mqd2mh7p3c6zims1vl65aawzyv0zpk0-fx-structured-1.0.drv": {
+    "name": "fx-structured-1.0",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "path": "/nix/store/ivahlqfz552abkfrbgiv4l507di6ivp0-fx-structured-1.0"
+      }
+    },
+    "env": {
+      "__json": "{\"src\":\"/nix/store/mm9v3d1i7qwwmh2aipygsq7n2jwcpk1z-src\",\"stdenv\":\"/nix/store/g0h36d9yyqhniv9g9h6wawb6ykgg88kr-stdenv-linux\"}"
+    }
+  },
+  "/nix/store/98g65skqk76r8km4v8b2kk8f2mv34bzk-fx-structured-trivial.drv": {
+    "name": "fx-structured-trivial",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "path": "/nix/store/bgmdy21pkix87jmyzbbmvfil4h77np0q-fx-structured-trivial"
+      }
+    },
+    "env": {
+      "__json": "{\"buildCommand\":\"echo hi > $out\",\"stdenv\":\"/nix/store/7qs9n9gnyilysrqz5szmvk5837v5j41d-stdenv-linux-no-cc\"}"
+    }
+  },
+  "/nix/store/bnbl2dyin0l85wb3w98k5a3iw2z5z47w-fx-nosubst.drv": {
+    "name": "fx-nosubst",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "path": "/nix/store/1r0yicv26mh6b64dk5r1swg456vppf0r-fx-nosubst"
+      }
+    },
+    "env": {
+      "allowSubstitutes": "",
+      "buildCommand": "echo hi > $out",
+      "stdenv": "/nix/store/7qs9n9gnyilysrqz5szmvk5837v5j41d-stdenv-linux-no-cc"
+    }
+  },
+  "/nix/store/c3yyr35yxsgaj2ivsxpzl3n64ffrd5ks-fx.tar.gz.drv": {
+    "name": "fx.tar.gz",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "hashAlgo": "sha256",
+        "path": "/nix/store/5jhp54cxfkbndvzs591hzfvsba1h2bqw-fx.tar.gz"
+      }
+    },
+    "env": {
+      "__json": "{\"preferLocalBuild\":true,\"stdenv\":\"/nix/store/7qs9n9gnyilysrqz5szmvk5837v5j41d-stdenv-linux-no-cc\"}"
+    }
+  },
+  "/nix/store/cb2h94fi1crfqjymm62c4bwc6wx13bhi-fx-noout-1.0.drv": {
+    "name": "fx-noout-1.0",
+    "system": "x86_64-linux",
+    "outputs": {
+      "bin": {
+        "path": "/nix/store/a913zyfih9vmrg72nv3kqw3qlydwr84w-fx-noout-1.0-bin"
+      },
+      "lib": {
+        "path": "/nix/store/342239wb3gl4501dl1q3i4zc2h8826pb-fx-noout-1.0-lib"
+      }
+    },
+    "env": {
+      "src": "/nix/store/mm9v3d1i7qwwmh2aipygsq7n2jwcpk1z-src",
+      "stdenv": "/nix/store/g0h36d9yyqhniv9g9h6wawb6ykgg88kr-stdenv-linux"
+    }
+  },
+  "/nix/store/i2nhd8vwl2x6s6vihfb3rhmrpmw8c4fn-fx-plain-1.0.drv": {
+    "name": "fx-plain-1.0",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "path": "/nix/store/xvjpxhvlbdc5fm0b2mp8757xpa79bkbg-fx-plain-1.0"
+      }
+    },
+    "env": {
+      "src": "/nix/store/mm9v3d1i7qwwmh2aipygsq7n2jwcpk1z-src",
+      "stdenv": "/nix/store/g0h36d9yyqhniv9g9h6wawb6ykgg88kr-stdenv-linux"
+    }
+  },
+  "/nix/store/xmxjdylx767a49yhc6hdb0p61ng7bqk8-fx-trivial.drv": {
+    "name": "fx-trivial",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "path": "/nix/store/kgpflp1598gbgskx1dv9vm7mm5j4bc10-fx-trivial"
+      }
+    },
+    "env": {
+      "buildCommand": "echo hi > $out",
+      "stdenv": "/nix/store/7qs9n9gnyilysrqz5szmvk5837v5j41d-stdenv-linux-no-cc"
+    }
+  },
+  "/nix/store/z9q8palm48lp3n28fy0ciy2hxnwnisgk-fx-structured-local-1.0.drv": {
+    "name": "fx-structured-local-1.0",
+    "system": "x86_64-linux",
+    "outputs": {
+      "out": {
+        "path": "/nix/store/kfjj8w31bxsjm2pcnlnnm9v7673v9jci-fx-structured-local-1.0"
+      }
+    },
+    "env": {
+      "__json": "{\"preferLocalBuild\":true,\"src\":\"/nix/store/mm9v3d1i7qwwmh2aipygsq7n2jwcpk1z-src\",\"stdenv\":\"/nix/store/g0h36d9yyqhniv9g9h6wawb6ykgg88kr-stdenv-linux\"}"
+    }
+  }
+}

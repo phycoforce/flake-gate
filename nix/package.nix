@@ -1,0 +1,54 @@
+{
+  lib,
+  buildGoModule,
+  git,
+  makeWrapper,
+  symlinkJoin,
+  writeText,
+}:
+let
+  flake-gate = buildGoModule {
+    pname = "flake-gate";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        ../go.mod
+        ../cmd
+        ../internal
+        ../testdata
+      ];
+    };
+    vendorHash = null; # standard library only
+    nativeBuildInputs = [ makeWrapper ];
+    nativeCheckInputs = [ git ];
+    # nix comes from PATH on purpose: it has to match the host's daemon.
+    postInstall = ''
+      wrapProgram $out/bin/flake-gate --suffix PATH : ${lib.makeBinPath [ git ]}
+    '';
+    passthru = { inherit withPolicy; };
+    meta = {
+      description = "Keeps a NixOS flake.lock cheap to switch to";
+      homepage = "https://github.com/phycoforce/flake-gate";
+      license = lib.licenses.mit;
+      mainProgram = "flake-gate";
+      platforms = lib.platforms.linux;
+    };
+  };
+
+  # The same program with its policy built in, so it runs without --policy.
+  withPolicy =
+    policy:
+    symlinkJoin {
+      name = "flake-gate-with-policy";
+      paths = [ flake-gate ];
+      nativeBuildInputs = [ makeWrapper ];
+      postBuild = ''
+        wrapProgram $out/bin/flake-gate \
+          --set-default FLAKE_GATE_POLICY ${writeText "flake-gate-policy.json" (builtins.toJSON policy)}
+      '';
+      passthru = { inherit policy; };
+      inherit (flake-gate) meta;
+    };
+in
+flake-gate

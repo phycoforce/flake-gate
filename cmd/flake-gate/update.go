@@ -1,0 +1,337 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/phycoforce/flake-gate/internal/gate"
+	"github.com/phycoforce/flake-gate/internal/lockfile"
+	"github.com/phycoforce/flake-gate/internal/nixexec"
+	"github.com/phycoforce/flake-gate/internal/policy"
+	"github.com/phycoforce/flake-gate/internal/update"
+	"github.com/phycoforce/flake-gate/internal/workspace"
+)
+
+type updateArgs struct {
+	CI         bool
+	Build      bool
+	PolicyPath string
+	Repo       string
+	Out        string
+	Inputs     []string
+}
+
+func parseUpdateArgs(args []string, errOut io.Writer) (updateArgs, error) {
+	fset := flag.NewFlagSet("update", flag.ContinueOnError)
+	fset.SetOutput(errOut)
+	fset.Usage = func() {
+		fmt.Fprintln(errOut, "usage: flake-gate update [flags] [input ...]   (default: every input)")
+		fset.PrintDefaults()
+	}
+	var a updateArgs
+	fset.BoolVar(&a.CI, "ci", false, "also run the policy's ciOnly checks, and write flake-update-summary.md, commit-message.txt and $GITHUB_OUTPUT")
+	fset.BoolVar(&a.Build, "build", false, "really build the system before accepting the new lock")
+	fset.StringVar(&a.PolicyPath, "policy", "", "policy JSON path (default: $FLAKE_GATE_POLICY)")
+	fset.StringVar(&a.Repo, "repo", ".", "directory of the flake, inside a git repository")
+	fset.StringVar(&a.Out, "out", os.Getenv("RUNNER_TEMP"), "directory for the --ci files (default: $RUNNER_TEMP)")
+	if err := fset.Parse(args); err != nil {
+		return updateArgs{}, err
+	}
+	a.Inputs = fset.Args()
+	if a.CI && a.Out == "" {
+		return updateArgs{}, errors.New("--ci needs --out DIR or $RUNNER_TEMP")
+	}
+	return a, nil
+}
+
+// runUpdate exits 0 when done (holds included), 1 when the run broke, and 2
+// when nothing could be judged. The repository only changes on 0, unless
+// reporting that change is what broke.
+func runUpdate(args []string) int {
+	a, err := parseUpdateArgs(args, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "flake-gate:", err)
+		return 1
+	}
+	pol, err := loadPolicy(a.PolicyPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "flake-gate:", err)
+		return 1
+	}
+	// SIGPIPE: left alone it kills the process before the scratch copy is gone.
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE}
+	if !signal.Ignored(syscall.SIGHUP) { // nohup
+		signals = append(signals, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
+	defer stop()
+	code, err := executeUpdate(ctx, a, pol)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "!! flake-update: %v\n", err)
+		return 1
+	}
+	return code
+}
+
+func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int, error) {
+	// A git hook exports these, and they would point every git and nix call
+	// made in the scratch copy back at the real repository.
+	for _, name := range []string{
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	} {
+		os.Unsetenv(name)
+	}
+	// Children run in the scratch copy, where a relative TMPDIR is elsewhere.
+	if tmp := os.Getenv("TMPDIR"); tmp != "" {
+		if abs, err := filepath.Abs(tmp); err == nil {
+			os.Setenv("TMPDIR", abs)
+		}
+	}
+	if !a.CI {
+		borrowGitHubToken(ctx)
+	} else if err := checkWritable(a.Out, os.Getenv("GITHUB_OUTPUT")); err != nil {
+		return 1, err
+	}
+	// The real file, tracked or not: the scratch copy only has tracked ones.
+	if !filepath.IsAbs(pol.Baseline) {
+		repo, err := filepath.Abs(a.Repo)
+		if err != nil {
+			return 1, err
+		}
+		pol.Baseline = filepath.Join(repo, pol.Baseline)
+	}
+	scratch, err := workspace.New(ctx, a.Repo)
+	if err != nil {
+		return 1, err
+	}
+	defer scratch.Close()
+	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI}
+	pins, err := c.Pins()
+	if errors.Is(err, fs.ErrNotExist) {
+		return 1, errors.New("flake.lock is missing or not tracked by git - run: nix flake lock && git add flake.lock")
+	}
+	if err != nil {
+		return 1, err
+	}
+	targets, err := selectInputs(pins, a.Inputs)
+	if err != nil {
+		return 1, err
+	}
+
+	res, err := update.Run(ctx, c, targets, func(format string, args ...any) { fmt.Printf(format+"\n", args...) })
+	if err != nil {
+		return 1, err
+	}
+	if j := res.CannotJudge; j != nil {
+		fmt.Fprintf(os.Stderr, "?? flake-update: cannot judge - %s\n", j.Explain())
+		if a.CI {
+			fmt.Printf("::error title=flake-update cannot judge::%s\n", j.Explain())
+			return 2, os.WriteFile(filepath.Join(a.Out, "flake-update-summary.md"), []byte(j.CannotJudgeSummary()), 0o644)
+		}
+		return 2, nil
+	}
+
+	if err := scratch.Restore(); err != nil {
+		return 1, err
+	}
+	before, err := scratch.Original("flake.lock")
+	if err != nil {
+		return 1, err
+	}
+	after, err := os.ReadFile(filepath.Join(scratch.Dir, "flake.lock"))
+	if err != nil {
+		return 1, err
+	}
+	// Not "was anything kept": a tip can move back to where it started.
+	changed := !bytes.Equal(before, after)
+	var diff, written []string
+	if changed {
+		if a.Build {
+			fmt.Println(">> flake-update: real build (requested with --build)")
+			if err := nixexec.BuildToplevel(ctx, scratch.Dir, pol.Toplevel, pol.AcceptFlakeConfig); err != nil {
+				return 1, fmt.Errorf("the new lock does not build, so it was not kept: %w", err)
+			}
+		}
+		if diff, err = lockfile.Diff(before, after); err != nil {
+			return 1, err
+		}
+		if written, err = scratch.WriteBack(); err != nil {
+			return 1, err
+		}
+	}
+
+	state := "unchanged"
+	if changed {
+		state = "changed"
+	}
+	fmt.Printf("\n>> flake-update result (lock %s):\n%s", state, res.Table())
+	if res.CurrentFails != "" {
+		fmt.Printf("\n?? flake-update: the current lock fails the same check, so these holds may not be the inputs' fault: %s\n", res.CurrentFails)
+	}
+	if others := slices.DeleteFunc(written, func(f string) bool { return filepath.Base(f) == "flake.lock" }); len(others) > 0 {
+		fmt.Printf("\n>> also written by your checks, commit it with the lock: %s\n", strings.Join(others, ", "))
+	}
+	if changed {
+		fmt.Print("\n>> gated: everything non-trivial in the new lock is substitutable.\n")
+		if !a.Build {
+			fmt.Println(">> NOT built locally - tolerated derivations (see gate output) compile at switch time.")
+		}
+	}
+	if a.CI {
+		return 0, writeCIFiles(a.Out, os.Getenv("GITHUB_OUTPUT"), res, changed, diff, pol.Update.CommitSubject)
+	}
+	return 0, nil
+}
+
+// checkWritable finds a bad --out before the work, not after it.
+func checkWritable(dir, githubOutput string) error {
+	f, err := os.CreateTemp(dir, ".flake-update-*")
+	if err != nil {
+		return err
+	}
+	f.Close()
+	os.Remove(f.Name())
+	if githubOutput == "" {
+		return nil
+	}
+	f, err = os.OpenFile(githubOutput, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func writeCIFiles(dir, githubOutput string, res update.Result, changed bool, diff []string, subject string) error {
+	if err := os.WriteFile(filepath.Join(dir, "flake-update-summary.md"), []byte(res.Summary(diff)), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "commit-message.txt"), []byte(res.CommitMessage(subject)), 0o644); err != nil {
+		return err
+	}
+	if githubOutput == "" {
+		return nil
+	}
+	f, err := os.OpenFile(githubOutput, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = fmt.Fprintf(f, "changed=%t\nheld=%d\n", changed, len(res.Held()))
+	return err
+}
+
+var inputName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
+
+// selectInputs checks requested names against the lock: nix only warns about
+// an unknown input, and a name from a CI form must never pass for a flag.
+func selectInputs(pins map[string]string, requested []string) ([]string, error) {
+	if len(requested) == 0 {
+		return slices.Sorted(maps.Keys(pins)), nil
+	}
+	var out []string
+	for _, name := range requested {
+		if !inputName.MatchString(name) {
+			return nil, fmt.Errorf("invalid input name: %q", name)
+		}
+		if _, ok := pins[name]; !ok {
+			fmt.Fprintf(os.Stderr, "flake-update: %q is not a root input with a lock entry of its own - skipping.\n", name)
+		} else if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no valid inputs requested")
+	}
+	return out, nil
+}
+
+// borrowGitHubToken lends gh's token to nix. Anonymous API use is capped at 60
+// requests an hour, and past it nix keeps the old rev and still exits 0.
+func borrowGitHubToken(ctx context.Context) {
+	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
+	token := strings.TrimSpace(string(out))
+	if err != nil || token == "" {
+		return
+	}
+	os.Setenv("NIX_CONFIG", "access-tokens = github.com="+token+"\n"+os.Getenv("NIX_CONFIG"))
+}
+
+// candidate is the scratch copy together with how to bump and judge it.
+type candidate struct {
+	*workspace.Scratch
+	pol policy.Compiled
+	ci  bool
+}
+
+func (c *candidate) Pins() (map[string]string, error) {
+	data, err := os.ReadFile(filepath.Join(c.Dir, "flake.lock"))
+	if err != nil {
+		return nil, err
+	}
+	return lockfile.Pins(data)
+}
+
+var rateLimit = regexp.MustCompile(`API rate limit exceeded|using cached version`)
+
+func (c *candidate) Bump(ctx context.Context, inputs []string) error {
+	out, err := nixexec.FlakeUpdate(ctx, c.Dir, inputs, c.pol.AcceptFlakeConfig, os.Stderr)
+	if rateLimit.MatchString(out) {
+		return update.ErrRateLimited
+	}
+	return err
+}
+
+func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, error) {
+	fmt.Printf(">> gate [%s]: flake-gate\n", label)
+	_, res := executeGate(ctx, executeOptions{Repo: c.Dir, Policy: c.pol})
+	j := update.Judgement{Verdict: res.Verdict}
+	switch res.Verdict {
+	case gate.CannotJudge:
+		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
+		for _, h := range res.Health {
+			if !h.Up {
+				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", h.Sub, h.Code))
+			}
+		}
+		return j, nil
+	case gate.Violation:
+		j.Reason = update.HoldReason(res, c.pol.Policy)
+		return j, nil
+	}
+	if label == update.CurrentLock {
+		return j, nil
+	}
+	for _, check := range c.pol.Update.Checks {
+		if check.CIOnly && !c.ci {
+			continue
+		}
+		fmt.Printf(">> gate [%s]: %s\n", label, check.Name)
+		cmd := exec.CommandContext(ctx, "sh", "-c", check.Run)
+		cmd.Dir = c.Dir
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		// Its own group, so stopping it also stops what sh started.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		if err := cmd.Run(); err != nil {
+			return update.Judgement{Verdict: gate.Violation, Reason: check.Name + " failed"}, nil
+		}
+	}
+	return j, nil
+}

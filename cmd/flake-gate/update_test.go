@@ -1,0 +1,356 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/phycoforce/flake-gate/internal/policy"
+	"github.com/phycoforce/flake-gate/internal/workspace"
+)
+
+// stubNix stands in for nix. Its flake.lock pins inputs a, b and c; "flake
+// update" moves the named ones to rev "new". The plan needs one package per
+// moved input, plus whatever $STUB_PLAN says.
+const stubNix = `#!/bin/sh
+echo "$PWD|$*" >>"$STUB_LOG"
+case "$1 $2" in
+"flake update")
+	shift 2
+	for i; do
+		case "$i" in --*) ;; *) sed -i "/\"$i-node\"/s/\"rev\":\"[a-z]*\"/\"rev\":\"new\"/" flake.lock ;; esac
+	done
+	echo "${STUB_UPDATE_SAYS:-updated}" >&2
+	;;
+"derivation show")
+	shift 2
+	printf '{"version":4,"derivations":{'
+	sep=
+	for d; do
+		n=${d##*/}
+		printf '%s"%s":{"system":"x86_64-linux","outputs":{"out":{"path":"%s"}}}' "$sep" "$n" "${n%.drv}"
+		sep=,
+	done
+	printf '}}'
+	;;
+build*)
+	case "$*" in *--no-link*) exit "${STUB_BUILD_RC:-0}" ;; esac
+	[ -z "$STUB_PLAN" ] || { echo "$STUB_PLAN" >&2; exit 1; }
+	moved=$(sed -n '/"rev":"new"/s/.*"\([abc]\)-node".*/\1/p' flake.lock)
+	[ -n "$moved" ] || exit 0
+	echo "these 9 derivations will be built:" >&2
+	for i in $moved; do echo "  /nix/store/0000000000000000000000000000000$i-pkg-$i-1.0.drv" >&2; done
+	;;
+esac
+`
+
+const stubLock = `{"nodes":{
+"a-node":{"locked":{"rev":"old"}},
+"b-node":{"locked":{"rev":"old"}},
+"c-node":{"locked":{"rev":"old"}},
+"root":{"inputs":{"a":"a-node","b":"b-node","c":"c-node","same":["a"]}}},"root":"root","version":7}
+`
+
+type updateRig struct {
+	repo, out, log string
+	pol            policy.Policy
+}
+
+// newRig is a git repository plus a cache that serves every package except
+// the unserved ones.
+func newRig(t *testing.T, unserved ...string) *updateRig {
+	t.Helper()
+	bin := t.TempDir()
+	r := &updateRig{repo: t.TempDir(), out: t.TempDir(), log: filepath.Join(bin, "log")}
+	for name, data := range map[string]string{
+		filepath.Join(bin, "nix"): stubNix, filepath.Join(bin, "gh"): "#!/bin/sh\necho gh-token\n",
+		filepath.Join(r.repo, "flake.lock"): stubLock, filepath.Join(r.repo, "flake.nix"): "generated for old old old\n",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("STUB_LOG", r.log)
+	t.Setenv("NIX_CONFIG", "")
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(r.out, "output"))
+	git := exec.Command("sh", "-euc", "git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm init")
+	git.Dir = r.repo
+	if out, err := git.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		for _, u := range unserved {
+			if strings.HasSuffix(req.URL.Path, "/0000000000000000000000000000000"+u+".narinfo") {
+				w.WriteHeader(404)
+			}
+		}
+	}))
+	t.Cleanup(cache.Close)
+	r.pol = policy.Policy{
+		Toplevel: ".#x", Substituters: []string{cache.URL}, Hydra: policy.HydraConfig{URL: "http://127.0.0.1:1"},
+		Commands: policy.Commands{HydraCheck: "task hydra-check"},
+		Update: policy.Update{CommitSubject: "subject", Checks: []policy.Check{
+			{Name: "codegen", Run: `echo "generated for $(sed -n 's/.*"rev":"\([a-z]*\)".*/\1/p' flake.lock | tr '\n' ' ' | sed 's/ $//')" >flake.nix`},
+		}},
+	}
+	return r
+}
+
+func (r *updateRig) run(t *testing.T, a updateArgs) (int, error) {
+	t.Helper()
+	pol, err := r.pol.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Repo, a.Out = r.repo, r.out
+	return executeUpdate(context.Background(), a, pol)
+}
+
+func (r *updateRig) state(t *testing.T) string {
+	t.Helper()
+	pins, err := (&candidate{Scratch: &workspace.Scratch{Dir: r.repo}}).Pins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%s %s %s", pins["a"], pins["b"], pins["c"])
+}
+
+func slurp(name string) string {
+	data, _ := os.ReadFile(name)
+	return string(data)
+}
+
+func TestExecuteUpdate_KeepsGoodInputsAndHoldsTheBrokenOne(t *testing.T) {
+	r := newRig(t, "b")
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	if got := r.state(t); got != "new old new" {
+		t.Errorf("lock = %s, want only b held", got)
+	}
+	if got := slurp(filepath.Join(r.repo, "flake.nix")); got != "generated for new old new\n" {
+		t.Errorf("flake.nix = %q, want it regenerated for the final lock", got)
+	}
+	want := "subject\n\nkept: a -> new\nkept: c -> new\nheld: b (unserved: pkg-b - Hydra inconclusive, run task hydra-check before re-baselining)\n"
+	if got := slurp(filepath.Join(r.out, "commit-message.txt")); got != want {
+		t.Errorf("commit message\n got:  %q\n want: %q", got, want)
+	}
+	if got := slurp(filepath.Join(r.out, "output")); got != "changed=true\nheld=1\n" {
+		t.Errorf("GITHUB_OUTPUT = %q", got)
+	}
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "| b | held | unserved: pkg-b") || !strings.Contains(got, "-a old\n+a new\n-c old\n+c new\n") {
+		t.Errorf("summary:\n%s", got)
+	}
+	for _, call := range strings.Split(strings.TrimSpace(slurp(r.log)), "\n") {
+		if dir, _, _ := strings.Cut(call, "|"); dir == r.repo {
+			t.Errorf("nix ran in the real repository: %s", call)
+		}
+	}
+}
+
+func TestExecuteUpdate_ChecksCanHold(t *testing.T) {
+	r := newRig(t)
+	r.pol.Update.Checks = append(r.pol.Update.Checks, policy.Check{
+		Name: "lint", CIOnly: true, Run: `! grep -q '"c-node".*new' flake.lock`,
+	})
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	if got := slurp(filepath.Join(r.out, "commit-message.txt")); r.state(t) != "new new old" || !strings.Contains(got, "held: c (lint failed)\n") {
+		t.Errorf("lock = %s, message %q", r.state(t), got)
+	}
+	r = newRig(t)
+	r.pol.Update.Checks = []policy.Check{{Name: "lint", CIOnly: true, Run: "false"}}
+	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil || r.state(t) != "new new new" {
+		t.Errorf("a ciOnly check ran locally: code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+func TestExecuteUpdate_ExitTwoChangesNothing(t *testing.T) {
+	for name, env := range map[string][2]string{
+		"outage":     {"STUB_PLAN", "error: unable to download 'https://h/x': HTTP error 502"},
+		"rate limit": {"STUB_UPDATE_SAYS", "warning: using cached version of github:x/y"},
+	} {
+		r := newRig(t)
+		t.Setenv(env[0], env[1])
+		code, err := r.run(t, updateArgs{CI: true})
+		os.Unsetenv(env[0])
+		if code != 2 || err != nil {
+			t.Errorf("%s: code %d, err %v, want 2", name, code, err)
+		}
+		if r.state(t) != "old old old" || slurp(filepath.Join(r.repo, "flake.nix")) != "generated for old old old\n" {
+			t.Errorf("%s: the repository changed", name)
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.HasPrefix(got, "## flake-update: cannot judge\n") {
+			t.Errorf("%s: summary %q", name, got)
+		}
+		if got := slurp(filepath.Join(r.out, "commit-message.txt")) + slurp(filepath.Join(r.out, "output")); got != "" {
+			t.Errorf("%s: left something to commit: %q", name, got)
+		}
+	}
+}
+
+func TestExecuteUpdate_FailedBuildKeepsTheOldLock(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("STUB_BUILD_RC", "1")
+	if code, err := r.run(t, updateArgs{Build: true}); code != 1 || err == nil || r.state(t) != "old old old" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	t.Setenv("STUB_BUILD_RC", "0")
+	if code, err := r.run(t, updateArgs{Build: true}); code != 0 || err != nil || r.state(t) != "new new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+// Kept inputs do not mean a new lock: a tip can move back.
+func TestExecuteUpdate_UnchangedLockIsNotAChange(t *testing.T) {
+	r := newRig(t)
+	r.pol.Update.Checks = []policy.Check{{Name: "moves back", Run: "git show HEAD:flake.lock >flake.lock"}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	if got := slurp(filepath.Join(r.out, "output")); got != "changed=false\nheld=0\n" {
+		t.Errorf("GITHUB_OUTPUT = %q", got)
+	}
+}
+
+func TestExecuteUpdate_BadOutputPathFailsBeforeTheWork(t *testing.T) {
+	r := newRig(t)
+	for name, spoil := range map[string]func(){
+		"--out":         func() { r.out = filepath.Join(r.out, "missing") },
+		"GITHUB_OUTPUT": func() { t.Setenv("GITHUB_OUTPUT", r.repo) }, // a directory
+	} {
+		good := r.out
+		spoil()
+		if code, err := r.run(t, updateArgs{CI: true}); code != 1 || err == nil || slurp(r.log) != "" {
+			t.Errorf("%s: code %d, err %v, nix calls %q", name, code, err, slurp(r.log))
+		}
+		r.out = good
+		t.Setenv("GITHUB_OUTPUT", "")
+	}
+}
+
+// sh does not forward a kill, so stopping a check must reach its children.
+func TestJudge_InterruptStopsTheWholeCheck(t *testing.T) {
+	r := newRig(t)
+	pidfile := filepath.Join(r.out, "pid")
+	r.pol.Update.Checks = []policy.Check{{Name: "slow", Run: "sleep 60 & echo $! >" + pidfile + "; wait"}}
+	pol, err := r.pol.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for strings.TrimSpace(slurp(pidfile)) == "" {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
+	if code, err := executeUpdate(ctx, updateArgs{Repo: r.repo}, pol); code != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(slurp(pidfile)))
+	for range 200 {
+		if stat := slurp(fmt.Sprintf("/proc/%d/stat", pid)); stat == "" || strings.Contains(stat, ") Z ") {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	syscall.Kill(pid, syscall.SIGKILL)
+	t.Error("the check's child outlived the interrupt")
+}
+
+func TestExecuteUpdate_ChecksGetAnAbsoluteTMPDIR(t *testing.T) {
+	r := newRig(t)
+	t.Chdir(r.out)
+	os.Mkdir("t", 0o755)
+	t.Setenv("TMPDIR", "t")
+	r.pol.Update.Checks = []policy.Check{{Name: "mktemp", Run: "mktemp"}}
+	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil || r.state(t) != "new new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+// The scratch copy only has tracked files; the baseline must not depend on it.
+func TestExecuteUpdate_ReadsAnUntrackedBaseline(t *testing.T) {
+	r := newRig(t, "b")
+	if err := os.WriteFile(filepath.Join(r.repo, "flake-gate-baseline.txt"), []byte("pkg-b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil || r.state(t) != "new new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+func TestExecuteUpdate_NoTrackedLock(t *testing.T) {
+	r := newRig(t)
+	cmd := exec.Command("git", "rm", "-q", "--cached", "flake.lock")
+	cmd.Dir = r.repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if code, err := r.run(t, updateArgs{}); code != 1 || err == nil || !strings.Contains(err.Error(), "git add flake.lock") {
+		t.Errorf("code %d, err %v", code, err)
+	}
+}
+
+func TestExecuteUpdate_OnlyTheRequestedInputs(t *testing.T) {
+	r := newRig(t)
+	if code, err := r.run(t, updateArgs{Inputs: []string{"c", "nope", "same"}}); code != 0 || err != nil || r.state(t) != "old old new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	for _, bad := range [][]string{{"nope"}, {"--impure"}, {"a;b"}} {
+		if code, err := r.run(t, updateArgs{Inputs: bad}); code != 1 || err == nil {
+			t.Errorf("%v: code %d, err %v, want a refusal", bad, code, err)
+		}
+	}
+}
+
+func TestExecuteUpdate_GitHubTokenIsOnlyBorrowedLocally(t *testing.T) {
+	for _, ci := range []bool{true, false} {
+		r := newRig(t)
+		if _, err := r.run(t, updateArgs{CI: ci}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(os.Getenv("NIX_CONFIG"), "github.com=gh-token"); got == ci {
+			t.Errorf("ci=%v: NIX_CONFIG = %q", ci, os.Getenv("NIX_CONFIG"))
+		}
+	}
+}
+
+// A pre-commit hook runs with GIT_DIR set.
+func TestExecuteUpdate_IgnoresAnInheritedGitDir(t *testing.T) {
+	r := newRig(t)
+	index := slurp(filepath.Join(r.repo, ".git", "index"))
+	t.Setenv("GIT_DIR", filepath.Join(r.repo, ".git"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(r.repo, ".git", "index"))
+	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil || r.state(t) != "new new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if slurp(filepath.Join(r.repo, ".git", "index")) != index {
+		t.Error("the real index was written to")
+	}
+}
+
+func TestParseUpdateArgs(t *testing.T) {
+	t.Setenv("RUNNER_TEMP", "")
+	if _, err := parseUpdateArgs([]string{"--ci"}, os.Stderr); err == nil {
+		t.Error("--ci without anywhere to write must fail before doing any work")
+	}
+	t.Setenv("RUNNER_TEMP", "/rt")
+	a, err := parseUpdateArgs([]string{"--ci", "--build", "--repo", "/r", "a", "b"}, os.Stderr)
+	if err != nil || !a.CI || !a.Build || a.Repo != "/r" || a.Out != "/rt" || strings.Join(a.Inputs, ",") != "a,b" {
+		t.Errorf("%+v, %v", a, err)
+	}
+}

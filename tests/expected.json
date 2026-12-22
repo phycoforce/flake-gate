@@ -1,0 +1,43 @@
+{
+  "counts": {
+    "build": 11,
+    "configArtifacts": 0,
+    "fod": 1,
+    "i686Tolerated": 0,
+    "localPolicy": 3,
+    "served": 0,
+    "tolerated": 1,
+    "trivial": 2,
+    "violations": 4
+  },
+  "tolerated": [
+    "test-tolerated"
+  ],
+  "trivial": [
+    "test-structured-trivial",
+    "test-trivial"
+  ],
+  "verdict": "fail",
+  "violations": [
+    {
+      "kind": "blocked",
+      "pname": "test-blocked",
+      "system": "x86_64-linux"
+    },
+    {
+      "kind": "new",
+      "pname": "test-outputs",
+      "system": "x86_64-linux"
+    },
+    {
+      "kind": "new",
+      "pname": "test-plain",
+      "system": "x86_64-linux"
+    },
+    {
+      "kind": "new",
+      "pname": "test-structured",
+      "system": "x86_64-linux"
+    }
+  ]
+}
