@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -43,6 +44,7 @@ type Client struct {
 	// could not settle it.
 	CheckCommand string
 	lookups      int
+	running      map[string]int // output hash -> build
 }
 
 func (c *Client) client() *http.Client {
@@ -53,9 +55,11 @@ func (c *Client) client() *http.Client {
 }
 
 type apiBuild struct {
-	ID          int  `json:"id"`
-	BuildStatus *int `json:"buildstatus"`
-	Finished    int  `json:"finished"`
+	ID          int    `json:"id"`
+	BuildStatus *int   `json:"buildstatus"`
+	Finished    int    `json:"finished"`
+	NixName     string `json:"nixname"`
+	Timestamp   int64  `json:"timestamp"`
 }
 
 func (b apiBuild) statusStr() string {
@@ -95,75 +99,167 @@ func statusName(s string) string {
 	}
 }
 
-// Verdict looks up the Hydra build of pname/system matching out's exact
-// store-path hash. The lookup budget must survive across calls, so that
-// state lives on the Client.
-func (c *Client) Verdict(ctx context.Context, pname, out, system string) Verdict {
+// deadAfter is how much older than another guess a job must be to count as
+// abandoned: nixpkgs.plasma-workspace still answers with builds from 2020.
+const deadAfter = 30 * 24 * 60 * 60
+
+// Verdict looks up the Hydra build that made out, the output of drv. Hydra
+// lists builds by attribute path, which the store name only hints at, so every
+// path attrsOf suggests is tried. The lookup budget must survive across calls,
+// so that state lives on the Client; it counts packages, not requests.
+func (c *Client) Verdict(ctx context.Context, pname, drv, out, system string) Verdict {
 	if system == "" {
 		system = "x86_64-linux"
 	}
-	hash := hashOf(out)
-	job := "nixpkgs." + pname + "." + system
+	drv = strings.TrimSuffix(path.Base(drv), ".drv") + ".drv"
+	hash, name := hashOf(out), nameOf(drv)
+	attrs := attrsOf(pname, name)
 	if c.lookups >= c.MaxLookups {
 		return Verdict{Class: Inconclusive, Detail: fmt.Sprintf(
-			"lookup skipped (budget of %d spent)%s", c.MaxLookups, c.checkHint(pname))}
+			"lookup skipped (budget of %d spent)%s", c.MaxLookups, c.checkHint(attrs[0]))}
 	}
 	c.lookups++
+	// "No job" leads to the baseline, so it takes an answer to every question.
+	unreachable := Verdict{Class: Inconclusive, Detail: "Hydra unreachable" + c.checkHint(attrs[0])}
 
 	project, jobsetName := splitJobset(c.Jobset)
-	builds, err := c.latestBuilds(ctx, project, jobsetName, job)
-	if err != nil {
-		return Verdict{Class: Inconclusive, Detail: "Hydra unreachable" + c.checkHint(pname)}
+	prefix := "nixpkgs."
+	if project == "nixpkgs" {
+		prefix = ""
 	}
-	if len(builds) == 0 {
-		return Verdict{Class: NoJob, Detail: fmt.Sprintf(
-			"no %s job %s (unfree, not a Hydra job, or the attr differs from the pname)%s", c.Jobset, job, c.checkHint(pname))}
-	}
-	newest := builds[0]
-	for _, b := range builds {
-		outs, err := c.buildOutputs(ctx, b.ID)
-		if err != nil || !containsHash(outs, hash) {
+	var closest string // the attribute to name, should no build have made out
+	var newest apiBuild
+	closestIsSame, unread := false, false
+	for _, attr := range attrs {
+		builds, err := c.latestBuilds(ctx, project, jobsetName, prefix+attr+"."+system)
+		if err != nil {
+			return unreachable
+		}
+		same := false
+		for _, b := range builds {
+			// Another version, or another package that shares the attribute.
+			if b.NixName != "" && b.NixName != name {
+				continue
+			}
+			same = true
+			outs, err := c.buildOutputs(ctx, b.ID)
+			if err != nil {
+				unread = true
+			} else if containsHash(outs, hash) {
+				return c.explain(b, builds[0])
+			}
+		}
+		if len(builds) == 0 || closestIsSame {
 			continue
 		}
-		url := fmt.Sprintf("%s/build/%d", c.BaseURL, b.ID)
-		switch {
-		case b.Finished != 1:
-			return Verdict{Class: Pending, Detail: "queued on Hydra, not built yet: " + url}
-		case b.statusStr() == "0":
-			return Verdict{Class: Pending, Detail: "Hydra built it but no cache serves it yet: " + url}
-		case b.statusStr() == "3" || b.statusStr() == "4":
-			return Verdict{Class: Pending, Detail: fmt.Sprintf("%s on Hydra, may be retried: %s", statusName(b.statusStr()), url)}
-		default:
-			detail := fmt.Sprintf("%s on Hydra for this exact output: %s", statusName(b.statusStr()), url)
-			if b.ID != newest.ID && newest.Finished == 1 && newest.statusStr() == "0" {
-				detail += fmt.Sprintf("; a later build succeeded (%s/build/%d), so it is fixed upstream and waits for the channel", c.BaseURL, newest.ID)
-			}
-			return Verdict{Class: FailedUpstream, Detail: detail}
+		if closest == "" || same || builds[0].Timestamp > newest.Timestamp+deadAfter {
+			closest, newest, closestIsSame = prefix+attr, builds[0], same
 		}
 	}
-	nstatus := "queued"
-	if newest.Finished == 1 {
-		nstatus = statusName(newest.statusStr())
+	// The jobs only list finished builds.
+	running, err := c.runningBuild(ctx, hash)
+	if err != nil || unread && running == 0 {
+		return unreachable
+	}
+	if running != 0 {
+		return Verdict{Class: Pending, Detail: fmt.Sprintf("Hydra is building it right now: %s/build/%d", c.BaseURL, running)}
+	}
+	// Hydra keeps the log of a build under its derivation, whatever the job is
+	// called. No log says nothing: not every build leaves one.
+	log := c.BaseURL + "/log/" + url.PathEscape(drv)
+	switch found, err := c.exists(ctx, log); {
+	case err != nil:
+		return unreachable
+	case found:
+		return Verdict{Class: FailedUpstream, Detail: "Hydra tried to build exactly this, and no cache has the result: " + log}
+	case closest == "":
+		return Verdict{Class: NoJob, Detail: fmt.Sprintf(
+			"no %s job on %s for %s (unfree, not built by Hydra, or under another name)%s",
+			c.Jobset, system, strings.Join(attrs, ", "), c.checkHint(attrs[0]))}
 	}
 	return Verdict{Class: Inconclusive, Detail: fmt.Sprintf(
-		"none of %s's last 10 builds made this output (newest: %s/build/%d, %s)%s",
-		job, c.BaseURL, newest.ID, nstatus, c.checkHint(pname))}
+		"none of the last 10 builds of %s.%s made this output (newest: %s, %s, %s/build/%d)%s",
+		closest, system, newest.NixName, statusName(newest.statusStr()), c.BaseURL, newest.ID,
+		c.checkHint(strings.TrimPrefix(closest, prefix)))}
 }
 
-func (c *Client) checkHint(pname string) string {
+// explain says what became of b, the build that made the output. newest is the
+// latest build of the same job.
+func (c *Client) explain(b, newest apiBuild) Verdict {
+	buildURL := fmt.Sprintf("%s/build/%d", c.BaseURL, b.ID)
+	switch b.statusStr() {
+	case "0":
+		return Verdict{Class: Pending, Detail: "Hydra built it but no cache serves it yet: " + buildURL}
+	case "3", "4":
+		return Verdict{Class: Pending, Detail: fmt.Sprintf("%s on Hydra, may be retried: %s", statusName(b.statusStr()), buildURL)}
+	}
+	detail := fmt.Sprintf("%s on Hydra for this exact output: %s", statusName(b.statusStr()), buildURL)
+	if newest.statusStr() == "0" {
+		detail += fmt.Sprintf("; a later build succeeded (%s/build/%d), so it is fixed upstream and waits for the channel", c.BaseURL, newest.ID)
+	}
+	return Verdict{Class: FailedUpstream, Detail: detail}
+}
+
+func (c *Client) checkHint(attr string) string {
 	if c.CheckCommand == "" {
 		return ""
 	}
-	return "; check: " + c.CheckCommand + " " + pname
+	return "; check: " + c.CheckCommand + " " + attr
 }
 
 func (c *Client) latestBuilds(ctx context.Context, project, jobsetName, job string) ([]apiBuild, error) {
-	u := fmt.Sprintf("%s/api/latestbuilds?nr=10&project=%s&jobset=%s&job=%s", c.BaseURL, project, jobsetName, job)
+	q := url.Values{"nr": {"10"}, "project": {project}, "jobset": {jobsetName}, "job": {job}}
 	var builds []apiBuild
-	if err := c.getJSON(ctx, u, &builds); err != nil {
+	if err := c.getJSON(ctx, c.BaseURL+"/api/latestbuilds?"+q.Encode(), &builds); err != nil {
 		return nil, err
 	}
 	return builds, nil
+}
+
+// runningBuild is the build making the output with this hash at the moment, in
+// any jobset, or 0. One answer serves the whole run.
+func (c *Client) runningBuild(ctx context.Context, hash string) (int, error) {
+	if c.running == nil {
+		var builds []struct {
+			apiBuild
+			buildDetail
+		}
+		if err := c.getJSON(ctx, c.BaseURL+"/status", &builds); err != nil {
+			return 0, err
+		}
+		c.running = map[string]int{}
+		for _, b := range builds {
+			if b.Finished == 1 {
+				continue
+			}
+			for _, o := range b.BuildOutputs {
+				c.running[hashOf(o.Path)] = b.ID
+			}
+		}
+	}
+	return c.running[hash], nil
+}
+
+// exists reports whether there is something at url. Only a 404 is a no.
+func (c *Client) exists(ctx context.Context, url string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return false, err
+	}
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	}
+	return false, fmt.Errorf("hydra: %s: HTTP %d", url, resp.StatusCode)
 }
 
 type buildDetail struct {
@@ -233,4 +329,10 @@ func hashOf(out string) string {
 		return base[:idx]
 	}
 	return base
+}
+
+// nameOf is the name and version in "<hash>-<name>.drv".
+func nameOf(drv string) string {
+	_, name, _ := strings.Cut(strings.TrimSuffix(drv, ".drv"), "-")
+	return name
 }
