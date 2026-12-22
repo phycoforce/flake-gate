@@ -256,15 +256,40 @@ func (s *Scratch) Save() error {
 			return fmt.Errorf("a check changed the submodule %s, and an update cannot write to submodules", m.path)
 		}
 	}
-	if _, err := s.git("add", "--all"); err != nil {
-		return err
-	}
-	tree, err := s.tree()
+	tree, err := s.stage()
 	if err != nil {
 		return err
 	}
 	s.good = tree
 	return nil
+}
+
+// State identifies the contents Save would keep. It changes with any of them.
+// The index stays as it is, for checks that look at git diff.
+func (s *Scratch) State() (string, error) {
+	index := filepath.Join(s.tmp, "index")
+	if err := os.Remove(index); err != nil && !gone(err) {
+		return "", err
+	}
+	if _, err := copyFile(filepath.Join(s.clone, ".git", "index"), index); err != nil {
+		return "", err
+	}
+	return s.stage("GIT_INDEX_FILE=" + index)
+}
+
+// Stage makes new files visible to nix, which only sees what git knows.
+func (s *Scratch) Stage() error {
+	_, err := s.stage()
+	return err
+}
+
+func (s *Scratch) stage(env ...string) (string, error) {
+	at := []string{"--git-dir=" + filepath.Join(s.clone, ".git"), "--work-tree=" + s.clone}
+	if _, err := gitEnv(s.ctx, env, s.clone, append(at, "add", "--all")...); err != nil {
+		return "", err
+	}
+	out, err := gitEnv(s.ctx, env, s.clone, append(at, "write-tree")...)
+	return line(out), err
 }
 
 // Restore drops everything since the last Save.
@@ -505,8 +530,15 @@ func gitIn(ctx context.Context, clone string, args ...string) ([]byte, error) {
 }
 
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return gitEnv(ctx, nil, dir, args...)
+}
+
+func gitEnv(ctx context.Context, env []string, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

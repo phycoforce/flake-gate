@@ -38,7 +38,7 @@ Save this as `flake-gate.json` in your flake, with your host's name and any othe
 Then check the lock you have now:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.5.0 -- check --policy flake-gate.json --cold
+$ nix run github:phycoforce/flake-gate/v0.6.0 -- check --policy flake-gate.json --cold
 ```
 
 `--cold` plans against an empty store. Without it, a system you have already built has nothing left to judge.
@@ -46,7 +46,7 @@ $ nix run github:phycoforce/flake-gate/v0.5.0 -- check --policy flake-gate.json 
 The first run usually lists a few packages that no cache ever has, such as unfree ones. If you are fine with building those yourself, record them as your baseline:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.5.0 -- check --policy flake-gate.json --cold --write-baseline
+$ nix run github:phycoforce/flake-gate/v0.6.0 -- check --policy flake-gate.json --cold --write-baseline
 ```
 
 This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then on, so read it before you commit it. Packages that Hydra failed to build, or has not finished, are left out, because waiting fixes those.
@@ -54,12 +54,12 @@ This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then o
 ## Update inputs
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.5.0 -- update --policy flake-gate.json
+$ nix run github:phycoforce/flake-gate/v0.6.0 -- update --policy flake-gate.json
 ```
 
 Get `check` to pass on your current lock first. As long as it fails, every input is held for the same reason.
 
-`update` tries all inputs together. If that fails, it tries them one at a time, then looks for held inputs that pass together, because some only work with each other's new version. All of this happens in a scratch copy, and your `flake.lock` only changes once a lock has passed.
+`update` tries all inputs together. If that fails, it tries them one at a time, then looks for held inputs that pass together, because some only work with each other's new version. An input that cannot be fetched is held too. All of this happens in a scratch copy, and your `flake.lock` only changes once a lock has passed.
 
 It works on the files git tracks, so `flake.lock` has to be one of them.
 
@@ -86,7 +86,7 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - id: update
-        run: nix run github:phycoforce/flake-gate/v0.5.0 -- update --ci --policy flake-gate.json
+        run: nix run github:phycoforce/flake-gate/v0.6.0 -- update --ci --policy flake-gate.json
       - if: steps.update.outputs.changed == 'true'
         run: |
           git config user.name 'github-actions[bot]'
@@ -107,7 +107,7 @@ A cache that does not answer only matters if something is missing that it might 
 ```nix
 # flake.nix
 inputs.flake-gate = {
-  url = "github:phycoforce/flake-gate/v0.5.0";
+  url = "github:phycoforce/flake-gate/v0.6.0";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -148,14 +148,14 @@ Only `toplevel` is required. An unknown setting is an error.
 | Setting | Default | |
 | --- | --- | --- |
 | `toplevel` | | What a switch would build |
-| `substituters` | `["https://cache.nixos.org"]` | Caches to probe, in order |
+| `substituters` | `["https://cache.nixos.org"]` | Caches to probe, in order. List the ones your machine uses: naming a cache here does not make Nix use it. |
 | `acceptFlakeConfig` | `false` | Trust the flake's own `nixConfig`. Turn it on if your extra caches are only named there. |
 | `baseline` | `flake-gate-baseline.txt` | Packages that are expected to build locally |
 | `block` | none | Packages that must never build locally, baseline or not: a name `prefix`, and optionally a `hint` on where it should come from |
 | `ownCache` | none | Your CI's cache, ignored while measuring the baseline |
 | `maxBuilds` | `2000` | More builds than this look like an outage, not a lock problem |
 | `maxI686` | `25` | Unserved 32-bit builds to tolerate, `0` for none |
-| `hydra.url`, `hydra.jobset`, `hydra.maxLookups` | hydra.nixos.org, `nixos/unstable`, `10` | Where to ask why a package is missing, and for how many packages per run. On a stable channel, set its jobset, for example `nixos/release-26.11`. |
+| `hydra.url`, `hydra.jobset`, `hydra.maxLookups` | hydra.nixos.org, `nixos/unstable`, `10` | Where to ask why a package is missing, and for how many packages per run (`0` for none). On a stable channel, set its jobset, for example `nixos/release-26.11`. |
 | `commands.*` | flake-gate's own | Commands the hints suggest, if you wrap them in a task runner |
 | `configArtifactRegex`, `kmodClosureRegex` | built in | Names of per-machine files that no cache can have |
 | `update.checks` | none | Your own tests (`name`, `run`, `ciOnly`). They run in the scratch copy. Files they regenerate are written back with the lock, so commit those too. |
@@ -163,7 +163,9 @@ Only `toplevel` is required. An unknown setting is an error.
 
 ## How it decides
 
-flake-gate reads the plan of `nix build --dry-run` and looks at every derivation in it. It sets aside what costs nothing or can never be cached: source downloads, `preferLocalBuild`, wrappers without a compiler, and per-machine files such as systemd units. For the rest it asks each cache directly. Whatever none of them has is a violation, unless your baseline lists it.
+flake-gate reads the plan of `nix build --dry-run` and looks at every derivation in it. It sets aside what costs nothing or can never be cached: source downloads, `preferLocalBuild`, wrappers without a compiler, and per-machine files such as systemd units. For the rest it asks each cache directly. A package counts as cached only if a cache has every part that is needed. Whatever none of the caches has is a violation, unless your baseline lists it.
+
+A cache is no help if Nix does not use it, or does not trust the key it signs with: Nix would still compile. flake-gate checks both, and exits 2 with what to change. In CI, which usually judges for another machine, a cache that only the runner does not use is just a note.
 
 For each violation it looks up that exact build on Hydra, so you know whether waiting will help:
 

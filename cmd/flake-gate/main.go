@@ -12,14 +12,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/phycoforce/flake-gate/internal/baseline"
 	"github.com/phycoforce/flake-gate/internal/gate"
 	"github.com/phycoforce/flake-gate/internal/hydra"
 	"github.com/phycoforce/flake-gate/internal/lockfile"
+	"github.com/phycoforce/flake-gate/internal/nixconf"
 	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/nixplan"
 	"github.com/phycoforce/flake-gate/internal/policy"
@@ -137,7 +140,16 @@ type executeOptions struct {
 	WriteBaseline bool
 	Policy        policy.Compiled
 	ExtraArgs     []string
+	// Probe is kept from one candidate to the next, for what it remembers.
+	Probe *probe.Client
+	// CI judges for the machine that switches later.
+	CI bool
 }
+
+// retryPause is how long to wait before asking a server again.
+var retryPause = time.Second
+
+func inCI() bool { v := os.Getenv("CI"); return v != "" && v != "false" && v != "0" }
 
 // executeGate wires nix/HTTP I/O around gate.Run and prints the gate's
 // stdout/stderr contract. It always returns a Result (even a synthesized
@@ -167,7 +179,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		// Own cache excluded: it only proves what a past run pushed, not
 		// what a candidate lock will need.
 		for _, s := range substituters {
-			if s != opts.Policy.OwnCache {
+			if !nixconf.SameCache(s, opts.Policy.OwnCache) {
 				subOverride = append(subOverride, s)
 			}
 		}
@@ -215,14 +227,29 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		LoadDerivations: func(drvs []string) ([][]byte, error) {
 			return nixexec.DerivationShow(ctx, opts.Repo, store, drvs, 300)
 		},
-		NixSubstituters: func() []string { return nixexec.Substituters(ctx, opts.Repo) },
-		Baseline:        baseline.Load(baselineText), Policy: pol,
+		NixConfig: func() (nixconf.Sources, bool) {
+			s, ok := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+			if strings.Contains(store, "require-sigs=") {
+				s.NoSigCheck = "FLAKE_GATE_STORE sets require-sigs"
+			}
+			return s, ok
+		},
+		Elsewhere: opts.CI || inCI(),
+		Baseline:  baseline.Load(baselineText), Policy: pol,
 		NixpkgsAgeDays: agePtr, WriteBaseline: opts.WriteBaseline,
 		Cold: store != "", NoBaselineFile: noBaseline,
 	}
-	result := gate.Run(ctx, &probe.Client{}, &hydra.Client{
-		BaseURL: opts.Policy.Hydra.URL, Jobset: opts.Policy.Hydra.Jobset, MaxLookups: *opts.Policy.Hydra.MaxLookups,
-		CheckCommand: opts.Policy.Commands.HydraCheck,
+	maxLookups := *opts.Policy.Hydra.MaxLookups
+	if opts.WriteBaseline && maxLookups > 0 {
+		maxLookups = math.MaxInt // what is not looked up would be tolerated for good
+		fmt.Fprintln(os.Stderr, "-- flake-gate: asking Hydra about every package no cache has. This can take a few minutes.")
+	}
+	if opts.Probe == nil {
+		opts.Probe = &probe.Client{RetryPause: retryPause}
+	}
+	result := gate.Run(ctx, opts.Probe, &hydra.Client{
+		BaseURL: opts.Policy.Hydra.URL, Jobset: opts.Policy.Hydra.Jobset, MaxLookups: maxLookups,
+		CheckCommand: opts.Policy.Commands.HydraCheck, RetryPause: retryPause,
 	}, in)
 
 	for _, l := range result.Stderr {

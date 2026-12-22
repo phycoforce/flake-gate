@@ -16,6 +16,7 @@ import (
 	"github.com/phycoforce/flake-gate/internal/baseline"
 	"github.com/phycoforce/flake-gate/internal/classify"
 	"github.com/phycoforce/flake-gate/internal/hydra"
+	"github.com/phycoforce/flake-gate/internal/nixconf"
 	"github.com/phycoforce/flake-gate/internal/nixplan"
 	"github.com/phycoforce/flake-gate/internal/policy"
 	"github.com/phycoforce/flake-gate/internal/probe"
@@ -64,6 +65,7 @@ type Result struct {
 	Reason      string             // headline cannot-judge/violation reason, "" on a clean pass
 	Eval        *nixplan.EvalCause // set only when evaluation itself failed
 	Permanent   bool               // a cannot-judge that no re-run will clear
+	Refused     string             // set if the reason is packages signed with a key nix does not trust
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
 	Violations  []ViolationRow
@@ -91,15 +93,18 @@ type Input struct {
 	// LoadDerivations, when set, replaces DerivationShowDocs and runs only once the
 	// plan passed the cheap guards (the max-builds cap must fail fast offline).
 	LoadDerivations func(drvs []string) ([][]byte, error)
-	// NixSubstituters returns the substituters nix uses without the flake's own;
-	// only called when nix refused those.
-	NixSubstituters func() []string
-	Baseline        baseline.Baseline
-	Policy          policy.Compiled // env overrides already applied
-	NixpkgsAgeDays  *int            // optional, only for the empty-plan message
-	WriteBaseline   bool
-	Cold            bool // planned against an empty store
-	NoBaselineFile  bool
+	// NixConfig returns what decides which caches and keys nix goes by. ok is
+	// false, and the checks that need it are skipped, when nix does not say.
+	NixConfig func() (nixconf.Sources, bool)
+	// Elsewhere: the system is for another machine, so the caches nix uses on
+	// this one say little about it.
+	Elsewhere      bool
+	Baseline       baseline.Baseline
+	Policy         policy.Compiled // env overrides already applied
+	NixpkgsAgeDays *int            // optional, only for the empty-plan message
+	WriteBaseline  bool
+	Cold           bool // planned against an empty store
+	NoBaselineFile bool
 }
 
 // Run executes the gate against already-captured nix output.
@@ -137,6 +142,10 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	// An unreachable cache only matters if something is missing that it may
 	// have. Everything else in the plan was found without it.
 	outage := net.Incomplete || len(unreachable) > 0
+	outageAdvice, outagePermanent := retryAdvice, false
+	if wrong := slices.DeleteFunc(slices.Clone(unreachable), func(h probe.Health) bool { return !h.NotACache }); len(wrong) > 0 {
+		outageAdvice, outagePermanent = wrong[0].Sub+" is not the address of a binary cache - correct it in the policy.", true
+	}
 
 	plan := nixplan.Parse(in.PlanText)
 
@@ -156,9 +165,15 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	}
 
 	// A baseline run hands nix its substituters explicitly.
+	var sources nixconf.Sources
+	configKnown := false
+	if !in.WriteBaseline && in.NixConfig != nil {
+		sources, configKnown = in.NixConfig()
+	}
+	config := sources.Effective(in.PlanText)
 	var unused []string
-	if !in.WriteBaseline && nixplan.IgnoredFlakeSubstituters(in.PlanText) {
-		unused = unusedSubstituters(in)
+	if configKnown && nixplan.IgnoredFlakeSubstituters(in.PlanText) {
+		unused = nixconf.Without(in.Policy.Substituters, config.Substituters)
 	}
 
 	hasUnknown := plan.UnknownCount > 0
@@ -226,10 +241,10 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		case classify.FOD:
 			fodCount++
 		case classify.Check:
-			if r.Out == "" {
+			if len(r.Outs) == 0 {
 				unprobeable = append(unprobeable, r)
 			} else {
-				toProbe = append(toProbe, probe.Candidate{Drv: r.Drv, Out: r.Out, System: r.System})
+				toProbe = append(toProbe, probe.Candidate{Drv: r.Drv, Outs: r.Outs, System: r.System})
 			}
 		}
 		if r.Trivial {
@@ -249,29 +264,70 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		violations += len(unprobeable)
 	}
 
-	results := probeClient.Probe(ctx, toProbe, in.Policy.Substituters)
+	var up []string
+	for _, h := range health {
+		if h.Up {
+			up = append(up, h.Sub)
+		}
+	}
+	results := probeClient.Probe(ctx, toProbe, up)
 	if len(results) != len(toProbe) {
 		return cannotJudge(fmt.Sprintf(
 			"probed %d of %d candidates - the probe itself failed; cannot judge.",
 			len(results), len(toProbe)), nil, health)
 	}
 
-	servedCount, unusable := 0, 0
+	// Nix would have fetched what a cache it uses has. So it does not use this
+	// one, or the path has only just arrived there.
+	servedCount := 0
 	var unserved []probe.Result
+	var unusable, unusableSubs []string
 	for _, r := range results {
-		if r.Served {
-			servedCount++
-			if slices.Contains(unused, r.Sub) {
-				unusable++
-			}
-		} else {
+		if !r.Served {
 			unserved = append(unserved, r)
+			continue
+		}
+		servedCount++
+		if subs := nixconf.Without(r.Subs, config.Substituters); configKnown && !sources.FlakeUnknown && len(subs) > 0 {
+			unusable = append(unusable, policy.PnameOf(strings.TrimSuffix(path.Base(r.Drv), ".drv")))
+			unusableSubs = append(unusableSubs, subs...)
 		}
 	}
 	sort.Slice(unserved, func(i, j int) bool { return unserved[i].Drv < unserved[j].Drv })
 
-	if unusable > 0 {
-		return ignoredSubstituters(fmt.Sprintf("%d build(s) a cache serves would still compile locally", unusable), unused, health)
+	if len(unusable) > 0 {
+		names, subs := few(policy.SortedPnames(unusable)), policy.SortedPnames(unusableSubs)
+		switch {
+		case len(unused) > 0:
+			return ignoredSubstituters(fmt.Sprintf("%d build(s) a cache serves would still compile locally", len(unusable)), unused, health)
+		case !in.Elsewhere:
+			return cannotEverJudge(
+				fmt.Sprintf("nix does not use %s on this machine, and would compile what only comes from there: %s", strings.Join(subs, ", "), names),
+				"add those substituters and their public keys to nix.conf: a cache in the policy is only asked, nix does not learn of it. If this judges for another machine, set CI=1.", health)
+		}
+		stderrLines = append(stderrLines, fmt.Sprintf("-- flake-gate: nix does not use %s on this machine. Counted as cached because the policy lists it: %s", strings.Join(subs, ", "), names))
+	}
+
+	// The plan says "will be fetched" whether or not nix accepts the signature.
+	switch {
+	case !configKnown || !config.CheckSigs:
+	case sources.NoSigCheck != "":
+		stderrLines = append(stderrLines, "-- flake-gate: signatures were not checked, because "+sources.NoSigCheck+".")
+	default:
+		fetched := probeClient.CheckFetched(ctx, plan.FetchPaths(), config.Substituters, config.Keys)
+		if len(fetched.Refused) > 0 {
+			return judgeRefused(fetched.Refused, health)
+		}
+		if missing := fetched.Unconfirmed; len(missing) > 0 {
+			if in.Cold && sources.Untrusted {
+				// A store of its own does not go through the daemon. A switch does.
+				if denied := onlyFrom(ctx, probeClient, missing, up); len(denied) > 0 {
+					return cannotEverJudge("the nix daemon does not let this user add caches, and would compile what only comes from those: "+pathNames(denied),
+						"add the caches and their public keys to /etc/nix/nix.conf, or this user to trusted-users.", health)
+				}
+			}
+			stderrLines = append(stderrLines, fmt.Sprintf("-- flake-gate: could not confirm %d path(s) nix plans to fetch. Their cache may need a password, be busy, or have dropped them: %s", len(missing), pathNames(missing)))
+		}
 	}
 
 	configArtifacts := 0
@@ -303,8 +359,14 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			continue
 		}
 		if in.WriteBaseline { // measurement only - neither tolerated nor a violation
-			if !in.Baseline.Tolerates(pname) {
+			if !in.Baseline.Tolerates(pname) && !outage { // an outage is refused below
 				v := hydraClient.Verdict(ctx, pname, u.Drv, u.Out, u.System)
+				if v.Unreachable {
+					// Recorded now, a package that only failed for today would
+					// be tolerated for good.
+					return appendCannotJudge(Result{Stderr: stderrLines}, "not writing a baseline: Hydra does not answer, so what failed there cannot be told from what it never builds", nil, health,
+						"re-run once "+in.Policy.Hydra.URL+" answers, or set hydra.maxLookups to 0 to record without asking.")
+				}
 				if v.Class == hydra.FailedUpstream || v.Class == hydra.Pending {
 					notMeasured = append(notMeasured, ViolationRow{
 						Pname: pname, Drv: u.Drv, Out: u.Out, System: u.System, Kind: "new", HydraClass: string(v.Class), HydraDetail: v.Detail,
@@ -371,8 +433,10 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	// merge semantics, stay tolerated forever.
 	if in.WriteBaseline && outage {
 		lines := append([]string{}, stderrLines...)
-		return appendCannotJudge(Result{Stderr: lines, Health: health, MeasuredUnserved: policy.SortedPnames(measuredUnserved)},
-			"not writing a baseline measured while substituters were unreachable", net.Evidence, health, retryAdvice)
+		res := appendCannotJudge(Result{Stderr: lines, Health: health, MeasuredUnserved: policy.SortedPnames(measuredUnserved)},
+			"not writing a baseline measured while substituters were unreachable", net.Evidence, health, outageAdvice)
+		res.Permanent = outagePermanent
+		return res
 	}
 
 	trivialUnique := policy.SortedPnames(trivialNames)
@@ -384,8 +448,8 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		if violations > 0 || len(i686Unique) > 0 {
 			// The summary line prints UNCONDITIONALLY before this check:
 			// it still exits 2, but stdout already has the counts.
-			res := appendCannotJudge(Result{Stderr: stderrLines, Health: health}, "violations/i686-tolerated above may be phantoms of the unreachable cache", net.Evidence, health, retryAdvice)
-			res.Summary = summary
+			res := appendCannotJudge(Result{Stderr: stderrLines, Health: health}, "violations/i686-tolerated above may be phantoms of the unreachable cache", net.Evidence, health, outageAdvice)
+			res.Summary, res.Permanent = summary, outagePermanent
 			return res
 		}
 		stderrLines = append(stderrLines, "?? flake-gate: passing with substituters down - no unserved row depended on them:")
@@ -449,25 +513,47 @@ func ignoredSubstituters(effect string, unused []string, health []probe.Health) 
 		"set acceptFlakeConfig in the policy to trust this flake's nixConfig, or add those substituters and their public keys to nix.conf.", health)
 }
 
-// unusedSubstituters lists the policy's substituters nix itself does not have.
-func unusedSubstituters(in Input) []string {
-	normal := func(u string) string {
-		u, _, _ = strings.Cut(u, "?")
-		return strings.TrimRight(u, "/")
+// judgeRefused is the verdict on packages nix plans to fetch and will refuse.
+func judgeRefused(refused []probe.Refused, health []probe.Health) Result {
+	var from []string
+	unsure := true
+	for _, r := range refused {
+		from = append(from, fmt.Sprintf("%s (signed by %s)", r.Sub, r.Signers))
+		unsure = unsure && r.Unsure
 	}
-	has := map[string]bool{}
-	if in.NixSubstituters != nil {
-		for _, u := range in.NixSubstituters() {
-			has[normal(u)] = true
-		}
+	reason := fmt.Sprintf("nix trusts no key of %s, and would compile the %d path(s) it plans to fetch from there: %s",
+		strings.Join(policy.SortedPnames(from), ", "), len(refused), refusedNames(refused))
+	if unsure {
+		return cannotJudge(reason+". Another cache did not answer", nil, health)
 	}
+	res := cannotEverJudge(reason, "add the cache's public key to trusted-public-keys in nix.conf, or to the flake's nixConfig and set acceptFlakeConfig. "+
+		"If a key of that name is there already, the cache has changed it: ask its owner, then replace the old one, because nix only uses the first of a name.", health)
+	res.Refused = refusedNames(refused)
+	return res
+}
+
+func refusedNames(refused []probe.Refused) string {
+	var paths []string
+	for _, r := range refused {
+		paths = append(paths, r.Path)
+	}
+	return pathNames(paths)
+}
+
+func pathNames(paths []string) string {
 	var out []string
-	for _, u := range in.Policy.Substituters {
-		if !has[normal(u)] {
-			out = append(out, u)
-		}
+	for _, p := range paths {
+		out = append(out, policy.PnameOf(path.Base(p)))
 	}
-	return out
+	return few(policy.SortedPnames(out))
+}
+
+// few joins names, and stops after ten.
+func few(names []string) string {
+	if len(names) > 10 {
+		names = append(slices.Clone(names[:10]), fmt.Sprintf("and %d more", len(names)-10))
+	}
+	return strings.Join(names, " ")
 }
 
 // appendCannotJudge appends the cannot-judge block to any stderr lines
@@ -593,4 +679,19 @@ func formatSummary(fetchCount int, download string, buildCount, localCount, fodC
 // reuses it for --write-baseline's "newly tolerated" line.
 func JoinTrailingSpace(names []string) string {
 	return strings.Join(names, " ") + " "
+}
+
+// onlyFrom lists those of paths that one of subs has.
+func onlyFrom(ctx context.Context, c *probe.Client, paths, subs []string) []string {
+	var candidates []probe.Candidate
+	for _, p := range paths {
+		candidates = append(candidates, probe.Candidate{Outs: []string{p}})
+	}
+	var out []string
+	for i, r := range c.Probe(ctx, candidates, subs) {
+		if r.Served {
+			out = append(out, paths[i])
+		}
+	}
+	return out
 }

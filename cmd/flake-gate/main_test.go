@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/phycoforce/flake-gate/internal/cachetest"
 	"github.com/phycoforce/flake-gate/internal/gate"
 	"github.com/phycoforce/flake-gate/internal/nixplan"
 	"github.com/phycoforce/flake-gate/internal/policy"
@@ -85,9 +86,7 @@ esac
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "nix-cache-info") {
-			w.WriteHeader(404)
-		}
+		cachetest.Answer(w, r, cachetest.Nothing)
 	}))
 	defer cache.Close()
 

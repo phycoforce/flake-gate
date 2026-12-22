@@ -20,6 +20,7 @@ type fake struct {
 	cand, good map[string]string
 	tips       map[string]string
 	bumpErr    func(inputs []string) error
+	unreadable error
 	judge      func(label string, cand map[string]string) Judgement
 	calls      []string
 }
@@ -34,6 +35,7 @@ func newFake(inputs ...string) *fake {
 }
 
 func (f *fake) Pins() (map[string]string, error) { return maps.Clone(f.cand), nil }
+func (f *fake) Readable(context.Context) error   { return f.unreadable }
 
 func (f *fake) Bump(_ context.Context, inputs []string) error {
 	if !maps.Equal(f.cand, f.good) {
@@ -374,11 +376,134 @@ func TestRun_CannotJudgeBlamesNoInput(t *testing.T) {
 	}
 }
 
-func TestRun_BatchThatDoesNotResolveIsAnError(t *testing.T) {
+// Nothing can be fetched: that is an outage, not every input's fault.
+func TestRun_NothingCanBeFetched(t *testing.T) {
+	for _, inputs := range [][]string{{"a"}, {"a", "b"}} {
+		f := newFake(inputs...)
+		f.bumpErr = func([]string) error { return errors.New("no such host") }
+		r, err := Run(context.Background(), f, inputs, quiet)
+		if err != nil || r.CannotJudge == nil || !strings.Contains(r.CannotJudge.Reason, "no input could be fetched (no such host)") || len(r.Inputs) != 0 {
+			t.Errorf("%v: %+v, %v", inputs, r, err)
+		}
+	}
+}
+
+// A typo in flake.nix also makes every fetch fail.
+func TestRun_BrokenFlakeIsAnErrorAndNoOutage(t *testing.T) {
+	f := newFake("a", "b")
+	f.bumpErr = func([]string) error { return errors.New("exit status 1") }
+	f.unreadable = errors.New("syntax error, unexpected EQ")
+	if _, err := Run(context.Background(), f, []string{"a", "b"}, quiet); err == nil || !strings.Contains(err.Error(), "nix cannot read this flake: syntax error") {
+		t.Errorf("err = %v", err)
+	}
+	if len(f.calls) != 1 {
+		t.Errorf("went on with %v", f.calls)
+	}
+}
+
+func TestRun_HoldsWhatCannotBeFetched(t *testing.T) {
+	gone := func(names ...string) func([]string) error {
+		return func(inputs []string) error {
+			for _, n := range names {
+				if slices.Contains(inputs, n) {
+					return errors.New("404 " + n)
+				}
+			}
+			return nil
+		}
+	}
+	for name, c := range map[string]struct {
+		gone, broken []string
+		want         string
+	}{
+		"one gone":              {[]string{"b"}, nil, "a=kept@new b=held(could not be fetched) c=kept@new"},
+		"one gone, one broken":  {[]string{"a"}, []string{"c"}, "a=held(could not be fetched) b=kept@new c=held(c is broken)"},
+		"all the others broken": {[]string{"a"}, []string{"b", "c"}, "a=held(could not be fetched) b=held(b is broken) c=held(c is broken)"},
+	} {
+		f := newFake("a", "b", "c")
+		f.bumpErr, f.judge = gone(c.gone...), refuses(c.broken...)
+		r, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
+		if err != nil || outcome(r) != c.want {
+			t.Errorf("%s: %s, %v; want %s", name, outcome(r), err, c.want)
+		}
+	}
+	// The held input's old version cannot be fetched either, so every
+	// candidate fails for a reason that is not its own.
+	f := newFake("a", "b")
+	f.bumpErr = gone("a")
+	f.judge = func(label string, _ map[string]string) Judgement {
+		return Judgement{Verdict: nixplan.CannotJudge, Reason: "cannot fetch a at " + label}
+	}
+	if r, err := Run(context.Background(), f, []string{"a", "b"}, quiet); err != nil || r.CannotJudge == nil || r.CannotJudge.Reason != "cannot fetch a at "+CurrentLock {
+		t.Errorf("%+v, %v", r, err)
+	}
+	// Only the others are up to date: still held, still no error.
+	f = newFake("a", "b")
+	f.tips["b"], f.bumpErr, f.judge = "old", gone("a"), refuses()
+	if r, err := Run(context.Background(), f, []string{"a", "b"}, quiet); err != nil || outcome(r) != "a=held(could not be fetched) b=current" {
+		t.Errorf("%s, %v", outcome(r), err)
+	}
+	f = newFake("a", "b")
+	f.bumpErr = func(inputs []string) error {
+		if len(inputs) == 1 {
+			return ErrRateLimited
+		}
+		return errors.New("404 a")
+	}
+	if r, err := Run(context.Background(), f, []string{"a", "b"}, quiet); err != nil || r.CannotJudge == nil {
+		t.Errorf("rate limit: %+v, %v", r, err)
+	}
+	// The same, but only once the others are fetched together.
+	f = newFake("a", "b", "c")
+	f.judge = refuses()
+	f.bumpErr = func(inputs []string) error {
+		switch {
+		case slices.Contains(inputs, "a"):
+			return errors.New("404 a")
+		case len(inputs) > 1:
+			return ErrRateLimited
+		}
+		return nil
+	}
+	if r, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet); err != nil || r.CannotJudge == nil {
+		t.Errorf("rate limit at the end: %+v, %v", r, err)
+	}
+}
+
+// All inputs are held, and then the current lock cannot be judged.
+func TestRun_OutageAtTheCurrentLockStops(t *testing.T) {
 	f := newFake("a")
-	f.bumpErr = func([]string) error { return errors.New("no such host") }
-	if _, err := Run(context.Background(), f, []string{"a"}, quiet); err == nil || !strings.Contains(err.Error(), "no such host") {
-		t.Fatalf("err = %v", err)
+	f.judge = func(label string, _ map[string]string) Judgement {
+		if label == CurrentLock {
+			return Judgement{Verdict: nixplan.CannotJudge, Reason: "down"}
+		}
+		return Judgement{Verdict: nixplan.Violation, Reason: "x"}
+	}
+	if r, err := Run(context.Background(), f, []string{"a"}, quiet); err != nil || r.CannotJudge == nil || r.CannotJudge.Reason != "down" {
+		t.Errorf("%+v, %v", r, err)
+	}
+}
+
+func TestRun_InterruptWhileFetchingOneAtATime(t *testing.T) {
+	for _, at := range []int{2, 3, 4} { // a alone, b alone, the rest
+		ctx, cancel := context.WithCancel(context.Background())
+		f := newFake("a", "b", "c")
+		f.judge = refuses()
+		calls := 0
+		f.bumpErr = func(inputs []string) error {
+			if calls++; calls == 1 || slices.Contains(inputs, "a") {
+				return errors.New("404")
+			}
+			if calls >= at {
+				cancel()
+				return errors.New("signal: killed")
+			}
+			return nil
+		}
+		if r, err := Run(ctx, f, []string{"a", "b", "c"}, quiet); at > 2 && !errors.Is(err, context.Canceled) {
+			t.Errorf("at %d: %+v, %v", at, r, err)
+		}
+		cancel()
 	}
 }
 
