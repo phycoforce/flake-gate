@@ -1,0 +1,62 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/phycoforce/flake-gate/internal/gate"
+	"github.com/phycoforce/flake-gate/internal/probe"
+)
+
+// patience is how much longer a run may wait for outages to pass. All checks
+// of one run share it, so a long bisect cannot wait over and over.
+type patience struct {
+	left  time.Duration
+	pause time.Duration // between two looks
+}
+
+func newPatience(total time.Duration) *patience {
+	return &patience{left: total, pause: min(time.Minute, max(total, time.Second))}
+}
+
+// judge runs the gate, and again after an outage as long as patience lasts.
+// What no wait can fix is returned at once.
+func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Result) {
+	for {
+		code, res := executeGate(ctx, opts)
+		if res.Verdict != gate.CannotJudge || res.Permanent || p.left < p.pause {
+			return code, res
+		}
+		fmt.Fprintf(os.Stderr, "?? flake-gate: %s - waiting up to %s for that to pass\n", res.Reason, p.left)
+		if !p.waitOut(ctx, res.Health) {
+			return code, res
+		}
+	}
+}
+
+// waitOut pauses at least once, then until every cache answers. false when
+// patience or the context ends first.
+func (p *patience) waitOut(ctx context.Context, health []probe.Health) bool {
+	var subs []string
+	for _, h := range health {
+		subs = append(subs, h.Sub)
+	}
+	for p.left >= p.pause {
+		p.left -= p.pause
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(p.pause):
+		}
+		allUp := true
+		for _, h := range (&probe.Client{}).CheckHealth(ctx, subs) {
+			allUp = allUp && h.Up
+		}
+		if allUp {
+			return ctx.Err() == nil
+		}
+	}
+	return false
+}

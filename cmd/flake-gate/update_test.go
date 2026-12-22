@@ -46,6 +46,11 @@ case "$1 $2" in
 build*)
 	case "$*" in *--no-link*) exit "${STUB_BUILD_RC:-0}" ;; esac
 	[ -z "$STUB_PLAN" ] || { echo "$STUB_PLAN" >&2; exit 1; }
+	if [ -n "$STUB_BLIP" ] && ! [ -e "$STUB_BLIP" ]; then # down for the first plan only
+		touch "$STUB_BLIP"
+		echo "error: unable to download 'https://h/x': HTTP error 502" >&2
+		exit 1
+	fi
 	moved=$(sed -n '/"rev":"new"/s/.*"\([abc]\)-node".*/\1/p' flake.lock)
 	[ -n "$moved" ] || exit 0
 	echo "these 9 derivations will be built:" >&2
@@ -201,6 +206,16 @@ func TestExecuteUpdate_ExitTwoChangesNothing(t *testing.T) {
 	}
 }
 
+func TestExecuteUpdate_WaitsOutAnOutage(t *testing.T) {
+	for wait, want := range map[time.Duration]int{0: 2, time.Second: 0} {
+		r := newRig(t)
+		t.Setenv("STUB_BLIP", filepath.Join(t.TempDir(), "over"))
+		if code, err := r.run(t, updateArgs{Wait: wait}); code != want || err != nil {
+			t.Errorf("wait %v: code %d, err %v, want %d", wait, code, err, want)
+		}
+	}
+}
+
 func TestExecuteUpdate_FailedBuildKeepsTheOldLock(t *testing.T) {
 	r := newRig(t)
 	t.Setenv("STUB_BUILD_RC", "1")
@@ -352,5 +367,15 @@ func TestParseUpdateArgs(t *testing.T) {
 	a, err := parseUpdateArgs([]string{"--ci", "--build", "--repo", "/r", "a", "b"}, os.Stderr)
 	if err != nil || !a.CI || !a.Build || a.Repo != "/r" || a.Out != "/rt" || strings.Join(a.Inputs, ",") != "a,b" {
 		t.Errorf("%+v, %v", a, err)
+	}
+	for want, args := range map[time.Duration][]string{
+		15 * time.Minute: {"--ci"}, 0: {}, time.Minute: {"--ci", "--wait", "1m"},
+	} {
+		if a, err := parseUpdateArgs(args, os.Stderr); err != nil || a.Wait != want {
+			t.Errorf("%v: Wait = %v (%v), want %v", args, a.Wait, err, want)
+		}
+	}
+	if a, _ := parseUpdateArgs([]string{"--ci", "--wait", "0"}, os.Stderr); a.Wait != 0 {
+		t.Errorf("--wait 0 must switch waiting off, got %v", a.Wait)
 	}
 }

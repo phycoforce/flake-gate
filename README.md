@@ -28,7 +28,7 @@ Save this as `flake-gate.json` in your flake, with your host's name and any othe
 Then check the lock you have now:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.1.0 -- check --policy flake-gate.json --cold
+$ nix run github:phycoforce/flake-gate/v0.2.0 -- check --policy flake-gate.json --cold
 ```
 
 `--cold` plans against an empty store. Without it, a system you have already built has nothing left to judge.
@@ -36,7 +36,7 @@ $ nix run github:phycoforce/flake-gate/v0.1.0 -- check --policy flake-gate.json 
 The first run usually lists a few packages that no cache ever has, such as unfree ones. If you are fine with building those yourself, record them as your baseline:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.1.0 -- check --policy flake-gate.json --cold --write-baseline
+$ nix run github:phycoforce/flake-gate/v0.2.0 -- check --policy flake-gate.json --cold --write-baseline
 ```
 
 This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then on, so read it before you commit it. Packages that Hydra failed to build, or has not finished, are left out, because waiting fixes those.
@@ -44,7 +44,7 @@ This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then o
 ## Update inputs
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.1.0 -- update --policy flake-gate.json
+$ nix run github:phycoforce/flake-gate/v0.2.0 -- update --policy flake-gate.json
 ```
 
 Get `check` to pass on your current lock first. As long as it fails, every input is held for the same reason.
@@ -76,7 +76,7 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - id: update
-        run: nix run github:phycoforce/flake-gate/v0.1.0 -- update --ci --policy flake-gate.json
+        run: nix run github:phycoforce/flake-gate/v0.2.0 -- update --ci --policy flake-gate.json
       - if: steps.update.outputs.changed == 'true'
         run: |
           git config user.name 'github-actions[bot]'
@@ -90,12 +90,14 @@ jobs:
 
 `--ci` sets the step outputs `changed` and `held`, and writes a commit message and a job summary that name every kept and held input. A push made with `GITHUB_TOKEN` does not start other workflows, so put your own tests in `update.checks` (below).
 
+If a cache does not answer, `--ci` waits up to 15 minutes for it to come back before it gives up with exit 2. Change that with `--wait`, or switch it off with `--wait 0`.
+
 ## With flake-parts
 
 ```nix
 # flake.nix
 inputs.flake-gate = {
-  url = "github:phycoforce/flake-gate/v0.1.0";
+  url = "github:phycoforce/flake-gate/v0.2.0";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -168,7 +170,7 @@ Exit codes, for both commands:
 | --- | --- |
 | `0` | `check`: nothing unexpected. `update`: done, held inputs included. |
 | `1` | `check`: violations, or the system does not evaluate. `update`: the run itself broke. |
-| `2` | Could not judge, for example because a cache was down. Nothing is blamed, and `update` changes nothing. |
+| `2` | Could not judge, for example because a cache was down. Nothing is blamed, and `update` changes nothing. `--wait 10m` gives an outage that long to pass first. |
 
 `check --json FILE` writes the full result for scripts.
 
