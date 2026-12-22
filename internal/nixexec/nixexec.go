@@ -6,6 +6,7 @@ package nixexec
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -97,9 +98,13 @@ func Substituters(ctx context.Context, dir string) []string {
 }
 
 // FlakeUpdate moves inputs of dir's flake.lock to their tips, copying nix's
-// output to log and returning it.
-func FlakeUpdate(ctx context.Context, dir string, inputs []string, acceptFlakeConfig bool, log io.Writer) (string, error) {
+// output to log and returning it. toplevel is what the lock is for.
+func FlakeUpdate(ctx context.Context, dir, toplevel string, inputs []string, acceptFlakeConfig bool, log io.Writer) (string, error) {
 	args := append([]string{"flake", "update"}, inputs...)
+	// Locking reads the flake too, so it needs the submodules as well.
+	if ref, _, _ := strings.Cut(toplevel, "#"); strings.Contains(ref, "?") {
+		args = append(args, "--flake", ref)
+	}
 	if acceptFlakeConfig {
 		args = append(args, "--accept-flake-config")
 	}
@@ -110,6 +115,24 @@ func FlakeUpdate(ctx context.Context, dir string, inputs []string, acceptFlakeCo
 	cmd.Stderr = cmd.Stdout
 	err := cmd.Run()
 	return out.String(), err
+}
+
+// FlakeMetadata reports whether nix can read the flake of toplevel at all.
+func FlakeMetadata(ctx context.Context, dir, toplevel string, acceptFlakeConfig bool) error {
+	ref, _, _ := strings.Cut(toplevel, "#")
+	if ref == "" {
+		ref = "."
+	}
+	args := []string{"flake", "metadata", ref, "--no-write-lock-file"}
+	if acceptFlakeConfig {
+		args = append(args, "--accept-flake-config")
+	}
+	cmd := exec.CommandContext(ctx, "nix", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nix %s: %w\n%s", strings.Join(args, " "), err, bytes.TrimSpace(out))
+	}
+	return nil
 }
 
 // BuildToplevel really builds the system, without leaving a result link.
