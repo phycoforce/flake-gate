@@ -28,7 +28,7 @@ let
     '';
     passthru = { inherit withPolicy; };
     meta = {
-      description = "Keeps a NixOS flake.lock cheap to switch to";
+      description = "Updates a NixOS flake, holding back the inputs that would break it or compile what no cache has";
       homepage = "https://github.com/phycoforce/flake-gate";
       license = lib.licenses.mit;
       mainProgram = "flake-gate";

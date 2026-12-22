@@ -1,18 +1,28 @@
 # flake-gate
 
-Update your NixOS flake without surprise compiles.
+Update your NixOS flake without breaking it, or compiling a browser.
 
-`nixos-unstable` regularly ships a package that no binary cache can serve: its build failed on Hydra, or has not finished. `nix flake update` takes it anyway, `--dry-run` exits 0, and your next switch compiles a browser. flake-gate finds that out first, and holds back only the input that causes it.
+`nix flake update` takes the newest version of everything, and you find out at the next switch what does not work. flake-gate tries the update in a scratch copy first. It keeps every input that works, and holds back only the ones that
 
-- **`flake-gate check`** answers one question about a lock: would anything compile locally that should have come from a cache?
-- **`flake-gate update`** bumps your inputs, keeps the ones that pass, and holds back the ones that don't, each with a reason.
+- **break your configuration:** an option or a package is gone, or a package is now marked as broken, insecure or unfree.
+- **do not fit together yet:** home-manager already needs something from a newer nixpkgs, for example. Inputs that need each other's new version are updated together.
+- **would make you compile** a package that no binary cache has, because its build on Hydra failed or has not finished. `nix build --dry-run` exits 0 in that case.
+- **fail your own tests,** if you give it any.
 
 ```console
 $ flake-gate update
-   kept     home-manager  69436795f4d7
+   kept     disko         3f1c5e0b9a27
+   held     home-manager  eval failed: attribute 'mkSomething' missing - see the run log
    held     nixpkgs       failed upstream on Hydra: lutris-unwrapped - self-heals once nixos-unstable ships a fix, never re-baseline
-   current  disko         -
+   current  sops-nix      -
 ```
+
+The next run tries the held inputs again, so they catch up by themselves once upstream is ready.
+
+There are two commands:
+
+- **`flake-gate update`** bumps your inputs as above, by hand or every night in CI. Your `flake.lock` only changes once the new one has passed.
+- **`flake-gate check`** judges the lock you have: does the system evaluate, and would anything compile that should have come from a cache?
 
 ## Try it
 
@@ -182,6 +192,7 @@ Exit codes, for both commands:
 - `update` needs the flake and its `flake.lock` in a git repository, and a `toplevel` that starts with `.#`, or `.?submodules=1#`.
 - `update` uses submodules as they are checked out, and Nix needs all of them to be. In GitHub Actions, set `submodules: recursive` on `actions/checkout`. If one of your checks changes a file in a submodule, `update` stops, because it never writes there.
 - With five or more inputs held at once, `update` does not try every combination of them.
+- `update` evaluates your system and looks at what a switch would build. It builds nothing unless you add `--build`, and it cannot tell whether a program still works once it runs.
 
 ## Origin
 

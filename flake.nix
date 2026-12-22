@@ -1,5 +1,5 @@
 {
-  description = "Keeps a NixOS flake.lock cheap to switch to";
+  description = "Updates a NixOS flake, holding back the inputs that would break it or compile what no cache has";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
