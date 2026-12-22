@@ -1,0 +1,16 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["github>phycoforce/renovate-config", ":timezone(Europe/London)"],
+  enabledManagers: ["github-actions"],
+  packageRules: [
+    {
+      // The shared preset merges these straight to main, without waiting for CI.
+      description: "One weekly PR, merged by hand. A compromised or rushed release is usually caught within days",
+      matchManagers: ["github-actions"],
+      groupName: "actions",
+      schedule: ["before 6am on Monday"],
+      minimumReleaseAge: "7 days",
+      automerge: false,
+    },
+  ],
+}
