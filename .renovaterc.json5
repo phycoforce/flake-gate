@@ -5,12 +5,24 @@
   packageRules: [
     {
       // The shared preset merges these straight to main, without waiting for CI.
-      description: "One weekly PR, merged by hand. A compromised or rushed release is usually caught within days",
+      description: "One weekly PR, merged by hand unless a rule below says otherwise. A compromised or rushed release is usually caught within days",
       matchManagers: ["github-actions"],
       groupName: "actions",
       schedule: ["before 6am on Monday"],
       minimumReleaseAge: "7 days",
       automerge: false,
+    },
+    {
+      // CI runs every action used here, with a read-only token and no secrets.
+      description: "Minor and patch updates merge themselves once CI has passed",
+      matchManagers: ["github-actions"],
+      matchUpdateTypes: ["minor", "patch"],
+      automerge: true,
+      automergeType: "pr",
+      automergeStrategy: "squash",
+      ignoreTests: false,
+      // GitHub's own auto-merge waits for required checks only, and there are none.
+      platformAutomerge: false,
     },
   ],
 }
