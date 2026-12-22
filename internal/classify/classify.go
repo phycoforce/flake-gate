@@ -4,9 +4,12 @@
 package classify
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -22,8 +25,8 @@ const (
 
 // Row is one classified BUILD derivation.
 type Row struct {
-	Drv     string // "<hash>-<name>.drv" (store-relative)
-	Out     string // output path ("" for a FOD - must never reach the probe)
+	Drv     string   // "<hash>-<name>.drv" (store-relative)
+	Outs    []string // paths of the outputs that are needed, "out" first; none for a FOD, or if one is not known yet
 	Kind    Kind
 	System  string
 	Trivial bool
@@ -38,6 +41,28 @@ type Derivation struct {
 	StructuredAttrs map[string]interface{} `json:"structuredAttrs"`
 	System          string                 `json:"system"`
 	Outputs         map[string]Output      `json:"outputs"`
+	InputDrvs       map[string]wanted      `json:"inputDrvs"` // before v4
+	Inputs          struct {
+		Drvs map[string]wanted `json:"drvs"`
+	} `json:"inputs"`
+}
+
+// wanted are the outputs a derivation needs of another.
+type wanted []string
+
+// UnmarshalJSON also reads the plain list that Lix writes.
+func (w *wanted) UnmarshalJSON(data []byte) error {
+	var list []string
+	if json.Unmarshal(data, &list) == nil {
+		*w = list
+		return nil
+	}
+	var o struct {
+		Outputs []string `json:"outputs"`
+	}
+	err := json.Unmarshal(data, &o)
+	*w = o.Outputs
+	return err
 }
 
 type Output struct {
@@ -134,21 +159,37 @@ func storeName(p string) string {
 // Classify turns decoded derivations into Rows, sorted by Drv so output
 // order is deterministic (jq's to_entries has no guaranteed order).
 func Classify(derivs map[string]Derivation) []Row {
+	// Nix builds a derivation because something else it builds needs an output
+	// that is missing. Outputs nothing needs may well be in no cache.
+	needed := map[string]map[string]bool{}
+	for _, d := range derivs {
+		for _, inputs := range []map[string]wanted{d.InputDrvs, d.Inputs.Drvs} {
+			for drv, outputs := range inputs {
+				drv = storeName(drv)
+				if needed[drv] == nil {
+					needed[drv] = map[string]bool{}
+				}
+				for _, o := range outputs {
+					needed[drv][o] = true
+				}
+			}
+		}
+	}
 	rows := make([]Row, 0, len(derivs))
 	for drv, d := range derivs {
-		rows = append(rows, classifyOne(drv, d))
+		rows = append(rows, classifyOne(drv, d, needed[drv]))
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Drv < rows[j].Drv })
 	return rows
 }
 
-func classifyOne(drv string, d Derivation) Row {
-	out, fod := resolveOutput(d.Outputs)
-	row := Row{Drv: drv, Out: out, System: d.System}
+func classifyOne(drv string, d Derivation, needed map[string]bool) Row {
+	outs, fod := resolveOutputs(d.Outputs, needed)
+	row := Row{Drv: drv, Outs: outs, System: d.System}
 	switch {
 	case fod:
 		row.Kind = FOD
-		row.Out = "" // a FOD row must never reach the probe
+		row.Outs = nil // a FOD row must never reach the probe
 	case isLocalPolicy(d):
 		row.Kind = Local
 	default:
@@ -158,29 +199,38 @@ func classifyOne(drv string, d Derivation) Row {
 	return row
 }
 
-// resolveOutput picks outputs.out.path, else the first output's path, else
-// "". fod is true when any output carries a "hash" key.
-func resolveOutput(outputs map[string]Output) (path string, fod bool) {
-	for _, o := range outputs {
-		if o.Hash != nil {
-			fod = true
+// resolveOutputs lists the path of every output that is needed, "out" first
+// and the others by name, or nothing if one has no path. Without a word on
+// what is needed, that is all of them. fod is true when any output carries a
+// "hash" key.
+func resolveOutputs(outputs map[string]Output, needed map[string]bool) (paths []string, fod bool) {
+	names := slices.SortedFunc(maps.Keys(outputs), func(a, b string) int {
+		if a == "out" || b == "out" {
+			return cmp.Compare(btoi(a != "out"), btoi(b != "out"))
 		}
-	}
-	if o, ok := outputs["out"]; ok && o.Path != "" {
-		return o.Path, fod
-	}
-	// Map order is unstable; take the lowest key deterministically.
-	keys := make([]string, 0, len(outputs))
-	for k := range outputs {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if outputs[k].Path != "" {
-			return outputs[k].Path, fod
+		return cmp.Compare(a, b)
+	})
+	known := true
+	for _, n := range names {
+		o := outputs[n]
+		fod = fod || o.Hash != nil
+		if len(needed) > 0 && !needed[n] {
+			continue
 		}
+		known = known && o.Path != ""
+		paths = append(paths, o.Path)
 	}
-	return "", fod
+	if !known {
+		return nil, fod
+	}
+	return paths, fod
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // isLocalPolicy checks preferLocalBuild/allowSubstitutes in env OR

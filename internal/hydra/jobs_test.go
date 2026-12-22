@@ -255,8 +255,16 @@ func TestVerdict_NoAnswerIsNotANo(t *testing.T) {
 
 func TestVerdict_StopsWhenHydraIsDown(t *testing.T) {
 	f := &fakeHydra{broken: "x86_64-linux"}
-	if f.verdict(t, "aeson", "2"); len(f.asked) != 1 {
-		t.Errorf("asked for %v", f.asked)
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, Jobset: "nixos/unstable", MaxLookups: 10}
+	for _, n := range []string{"aeson", "blender"} {
+		if v := c.Verdict(context.Background(), n, drvHash+n+"-1.drv", outHash+n+"-1", ""); !v.Unreachable {
+			t.Errorf("%s: got %+v", n, v)
+		}
+	}
+	if want := slices.Repeat([]string{"nixpkgs.aeson.x86_64-linux"}, 3); !slices.Equal(f.asked, want) {
+		t.Errorf("asked for %v, want one question, three times", f.asked)
 	}
 }
 

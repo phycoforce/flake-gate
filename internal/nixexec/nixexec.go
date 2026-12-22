@@ -6,16 +6,28 @@ package nixexec
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/phycoforce/flake-gate/internal/nixconf"
 )
 
 // DryRunOptions builds this exact argv shape:
 // <toplevel> --dry-run [--accept-flake-config] --log-format raw
-// --no-write-lock-file [--store X] [--option accept-flake-config false
+// --no-write-lock-file --option narinfo-cache-positive-ttl 3600
+// --option narinfo-cache-negative-ttl <seconds this has been running>
+// [--store X] [--option accept-flake-config false
 // --option substituters "<space-joined>"] [extra args], stdin=/dev/null.
 type DryRunOptions struct {
 	Dir      string
@@ -69,12 +81,17 @@ func DryRunPlan(ctx context.Context, opts DryRunOptions) (stderr string, exitCod
 	return errBuf.String(), -1, runErr
 }
 
+var started = time.Now()
+
 func dryRunArgs(opts DryRunOptions) []string {
 	args := []string{"build", opts.Toplevel, "--dry-run"}
 	if opts.AcceptFlakeConfig {
 		args = append(args, "--accept-flake-config")
 	}
-	args = append(args, "--log-format", "raw", "--no-write-lock-file")
+	// Nix remembers for a month what a cache had. What it had not is only
+	// good for the candidates of this run.
+	args = append(args, "--log-format", "raw", "--no-write-lock-file",
+		"--option", "narinfo-cache-positive-ttl", "3600", "--option", "narinfo-cache-negative-ttl", strconv.Itoa(int(time.Since(started).Seconds())))
 	if opts.Store != "" {
 		args = append(args, "--store", opts.Store)
 	}
@@ -85,16 +102,161 @@ func dryRunArgs(opts DryRunOptions) []string {
 	return append(args, opts.ExtraArgs...)
 }
 
-// Substituters returns the substituters nix uses on its own, without any a
-// flake asks for. nil when nix does not say.
-func Substituters(ctx context.Context, dir string) []string {
-	cmd := exec.CommandContext(ctx, "nix", "config", "show", "substituters")
+// ConfigSources asks nix, and the flake in dir or above it, for everything
+// that decides which caches and keys nix goes by. ok is false when nix does
+// not say. elsewhere: the toplevel is another flake than that one. args are
+// what nix build gets besides.
+func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string) (s nixconf.Sources, ok bool) {
+	var raw map[string]struct {
+		Value any `json:"value"`
+	}
+	show := append([]string{"config", "show", "--json"}, settingsIn(args)...)
+	if err := nixJSON(ctx, dir, nil, &raw, show...); err != nil {
+		return s, false
+	}
+	lists := func() nixconf.Settings {
+		l := nixconf.Settings{}
+		for name, v := range raw {
+			if w, ok := words(v.Value); ok {
+				l[name] = w
+			}
+		}
+		return l
+	}
+	s.Client = lists()
+	s.RequireSigs, _ = raw["require-sigs"].Value.(bool)
+
+	var info struct {
+		Trusted any `json:"trusted"` // true, 1, or null for unknown
+	}
+	if nixJSON(ctx, dir, nil, &info, "store", "info", "--json") == nil && (info.Trusted == false || info.Trusted == 0.0) {
+		s.Untrusted = true
+		raw = nil
+		if err := nixJSON(ctx, dir, []string{"NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="}, &raw, show...); err != nil {
+			return s, false
+		}
+		s.Daemon = lists()
+		s.RequireSigs, _ = raw["require-sigs"].Value.(bool)
+	}
+	// Nix also trusts the keys it signs with itself.
+	for _, conf := range []nixconf.Settings{s.Client, s.Daemon} {
+		for _, file := range conf["secret-key-files"] {
+			key, err := publicKey(file)
+			if err != nil {
+				s.NoSigCheck = "a file in nix's secret-key-files cannot be read"
+				continue
+			}
+			conf["trusted-public-keys"] = append(conf["trusted-public-keys"], key)
+		}
+	}
+
+	flake := flakeDir(dir)
+	if elsewhere || flake == "" {
+		s.FlakeUnknown, s.NoSigCheck = true, "the toplevel is not the flake in this directory"
+		return s, true
+	}
+	// Imported, not evaluated as a flake, which would fetch its inputs.
+	var conf map[string]any
+	err := nixJSON(ctx, flake, nil, &conf, "eval", "--json", "--option", "pure-eval", "false", "--option", "restrict-eval", "false", "--file", "flake.nix", "nixConfig")
+	var failed *exec.ExitError
+	switch {
+	case err == nil:
+		s.Flake = nixconf.Settings{}
+		for name, v := range conf {
+			if w, ok := words(v); ok {
+				s.Flake[name] = w
+			}
+		}
+	case errors.As(err, &failed) && strings.Contains(string(failed.Stderr), "attribute 'nixConfig'"):
+		// It has none.
+	default:
+		s.FlakeUnknown, s.NoSigCheck = true, "the flake's nixConfig cannot be read"
+	}
+	return s, true
+}
+
+// settingsIn picks what changes caches or signatures from nix build arguments.
+// The others may mean nothing to nix config.
+func settingsIn(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		name := strings.TrimPrefix(strings.TrimPrefix(args[i], "--"), "extra-")
+		switch {
+		case args[i] == "--option" && i+2 < len(args):
+			out = append(out, args[i:i+3]...)
+			i += 2
+		case slices.Contains([]string{"substituters", "trusted-substituters", "trusted-public-keys", "secret-key-files"}, name) && i+1 < len(args):
+			out = append(out, args[i:i+2]...)
+			i++
+		case args[i] == "--no-require-sigs" || args[i] == "--require-sigs":
+			out = append(out, args[i])
+		}
+	}
+	return out
+}
+
+// publicKey derives "<name>:<base64>" from a file nix signs with.
+func publicKey(file string) (string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	name, secret, _ := strings.Cut(strings.TrimSpace(string(data)), ":")
+	raw, err := base64.StdEncoding.DecodeString(secret)
+	if err != nil || len(raw) != ed25519.PrivateKeySize {
+		return "", errors.New("not a secret key")
+	}
+	return name + ":" + base64.StdEncoding.EncodeToString(ed25519.PrivateKey(raw).Public().(ed25519.PublicKey)), nil
+}
+
+// flakeDir finds the flake.nix nix would use from dir, "" if there is none.
+func flakeDir(dir string) string {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "flake.nix")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// words reads a list setting, which nix also takes as one string.
+func words(v any) ([]string, bool) {
+	switch v := v.(type) {
+	case string:
+		return strings.Fields(v), true
+	case []any:
+		out := []string{}
+		for _, e := range v {
+			s, ok := e.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func nixJSON(ctx context.Context, dir string, env []string, v any, args ...string) error {
+	cmd := exec.CommandContext(ctx, "nix", args...)
 	cmd.Dir = dir
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	out, err := cmd.Output()
 	if err != nil {
-		return nil
+		return err
 	}
-	return strings.Fields(string(out))
+	return json.Unmarshal(out, v)
 }
 
 // FlakeUpdate moves inputs of dir's flake.lock to their tips, copying nix's

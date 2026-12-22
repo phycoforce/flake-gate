@@ -41,7 +41,7 @@ var (
 	// NetErrorRe matches a transport failure,
 	// not a judgment about this lock - checked only when nix exited non-zero.
 	// nix <= 2.35 wraps a failed tarball input; Lix spells out the curl code.
-	NetErrorRe = regexp.MustCompile(`^[[:space:]]*(● )?error: (Failed to open archive \(Source threw exception: error: )?unable to download '[^']+': (HTTP error (5[0-9]{2}|408|429)|[A-Z].*\((curl error code=)?[0-9]+\))|API rate limit exceeded`)
+	NetErrorRe = regexp.MustCompile(`^[[:space:]]*(● )?error: (Failed to open archive \(Source threw exception: error: )?unable to download '[^']+': (HTTP error (5[0-9]{2}|408|429)|[A-Z].*\((curl error code=)?[0-9]+\))|^[[:space:]]*(● )?error: Failed to fetch git repository '(https?|ssh|git):|API rate limit exceeded`)
 
 	re5xxEvidence   = regexp.MustCompile(`unable to download '(https?://[^/']+)[^']*': HTTP error ([0-9]{3})`)
 	reDaemonDied    = regexp.MustCompile(`Nix daemon disconnected unexpectedly|error: (async stream ended|stream ended unexpectedly)`)
@@ -110,10 +110,15 @@ func Parse(planText string) Plan {
 }
 
 // BuildDrvs returns the sorted, de-duplicated BUILD-section paths.
-func (p Plan) BuildDrvs() []string {
+func (p Plan) BuildDrvs() []string { return p.paths(Build) }
+
+// FetchPaths returns the sorted, de-duplicated paths nix plans to fetch.
+func (p Plan) FetchPaths() []string { return p.paths(Fetch) }
+
+func (p Plan) paths(sec Section) []string {
 	set := map[string]struct{}{}
 	for _, r := range p.Records {
-		if r.Section == Build {
+		if r.Section == sec {
 			set[r.StorePath] = struct{}{}
 		}
 	}

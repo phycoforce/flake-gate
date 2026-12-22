@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -82,8 +83,8 @@ func TestClassify_FOD_NoOutputPath(t *testing.T) {
 	if r.Kind != FOD {
 		t.Fatalf("Kind = %q, want fod", r.Kind)
 	}
-	if r.Out != "" {
-		t.Fatalf("Out = %q, want \"\" (a FOD row must never carry a probeable output path)", r.Out)
+	if len(r.Outs) != 0 {
+		t.Fatalf("Outs = %q, want none (a FOD row must never carry a probeable output path)", r.Outs)
 	}
 }
 
@@ -97,8 +98,8 @@ func TestClassify_CheckRow(t *testing.T) {
 	if r.Kind != Check {
 		t.Fatalf("Kind = %q, want check", r.Kind)
 	}
-	if r.Out != "h1-ordinary" {
-		t.Fatalf("Out = %q", r.Out)
+	if !slices.Equal(r.Outs, []string{"h1-ordinary"}) {
+		t.Fatalf("Outs = %q", r.Outs)
 	}
 }
 
@@ -170,10 +171,10 @@ func TestClassify_MultiDocMerge(t *testing.T) {
 func TestClassify_SameRowsFromEveryNixVersion(t *testing.T) {
 	want := []Row{
 		{Drv: "0lhxx914nd3j4f1wv1q498arci22c6sx-fx-local.drv", Kind: Local, Trivial: true},
-		{Drv: "3rxas6j4x80hbi1z9jcb7m459ckflxlk-fx-multi-1.0.drv", Out: "lrqvajxz097l4wqdnigv3wjc0fcxiw61-fx-multi-1.0", Kind: Check},
-		{Drv: "98g65skqk76r8km4v8b2kk8f2mv34bzk-fx-structured-trivial.drv", Out: "bgmdy21pkix87jmyzbbmvfil4h77np0q-fx-structured-trivial", Kind: Check, Trivial: true},
+		{Drv: "3rxas6j4x80hbi1z9jcb7m459ckflxlk-fx-multi-1.0.drv", Outs: []string{"lrqvajxz097l4wqdnigv3wjc0fcxiw61-fx-multi-1.0", "jgrv41vm7z5fbkp0zpjr6k5ihn28yiyv-fx-multi-1.0-dev"}, Kind: Check},
+		{Drv: "98g65skqk76r8km4v8b2kk8f2mv34bzk-fx-structured-trivial.drv", Outs: []string{"bgmdy21pkix87jmyzbbmvfil4h77np0q-fx-structured-trivial"}, Kind: Check, Trivial: true},
 		{Drv: "c3yyr35yxsgaj2ivsxpzl3n64ffrd5ks-fx.tar.gz.drv", Kind: FOD},
-		{Drv: "cb2h94fi1crfqjymm62c4bwc6wx13bhi-fx-noout-1.0.drv", Out: "a913zyfih9vmrg72nv3kqw3qlydwr84w-fx-noout-1.0-bin", Kind: Check},
+		{Drv: "cb2h94fi1crfqjymm62c4bwc6wx13bhi-fx-noout-1.0.drv", Outs: []string{"a913zyfih9vmrg72nv3kqw3qlydwr84w-fx-noout-1.0-bin", "342239wb3gl4501dl1q3i4zc2h8826pb-fx-noout-1.0-lib"}, Kind: Check},
 		{Drv: "i2nhd8vwl2x6s6vihfb3rhmrpmw8c4fn-fx-plain-1.0.drv", Kind: Check},
 		{Drv: "z9q8palm48lp3n28fy0ciy2hxnwnisgk-fx-structured-local-1.0.drv", Kind: Local},
 	}
@@ -212,7 +213,7 @@ func TestClassify_SameRowsFromEveryNixVersion(t *testing.T) {
 					t.Errorf("no row for %s", w.Drv)
 					continue
 				}
-				if got.Kind != w.Kind || got.Trivial != w.Trivial || got.System != "x86_64-linux" || (w.Out != "" && got.Out != w.Out) {
+				if got.Kind != w.Kind || got.Trivial != w.Trivial || got.System != "x86_64-linux" || (w.Outs != nil && !slices.Equal(got.Outs, w.Outs)) {
 					t.Errorf("got %+v, want %+v", got, w)
 				}
 			}
@@ -276,5 +277,28 @@ func TestClassify_RealDerivationShowFixture(t *testing.T) {
 	}
 	if !sawStructuredAttrsLocal {
 		t.Fatalf("expected home-manager-path.drv (structuredAttrs-only preferLocalBuild) classified local - the real-world shape of the Aug-02 blind spot")
+	}
+}
+
+// nix builds a package for the outputs something needs. A cache may well lack
+// the others.
+func TestClassify_OnlyTheOutputsThatAreNeeded(t *testing.T) {
+	outputs := `"outputs":{"out":{"path":"o-p"},"dev":{"path":"d-p-dev"},"doc":{"path":"c-p-doc"}}`
+	for name, doc := range map[string]string{
+		"nix before v4": `{"/nix/store/p.drv":{` + outputs + `},"/nix/store/u.drv":{"outputs":{"out":{"path":"/nix/store/u-u"}},"inputDrvs":{"/nix/store/p.drv":{"dynamicOutputs":{},"outputs":["dev","out"]},"/nix/store/cached.drv":{"outputs":["out"]}}}}`,
+		"a plain list":  `{"/nix/store/p.drv":{` + outputs + `},"/nix/store/u.drv":{"outputs":{"out":{"path":"/nix/store/u-u"}},"inputDrvs":{"/nix/store/p.drv":["dev","out"]}}}`,
+		"v4":            `{"version":4,"derivations":{"p.drv":{` + outputs + `},"u.drv":{"outputs":{"out":{"path":"u-u"}},"inputs":{"drvs":{"p.drv":{"dynamicOutputs":{},"outputs":["dev"]}},"srcs":[]}},"v.drv":{"outputs":{"out":{"path":"v-v"}},"inputs":{"drvs":{"p.drv":{"outputs":["out"]}}}}}}`,
+	} {
+		derivs, err := Parse([]byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := Classify(derivs)[0].Outs; !slices.Equal(got, []string{"o-p", "d-p-dev"}) {
+			t.Errorf("%s: Outs = %q", name, got)
+		}
+	}
+	derivs, _ := Parse([]byte(`{"p.drv":{` + outputs + `}}`))
+	if got := Classify(derivs)[0].Outs; len(got) != 3 {
+		t.Errorf("nothing says what is needed: Outs = %q, want all", got)
 	}
 }

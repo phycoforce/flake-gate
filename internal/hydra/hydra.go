@@ -6,6 +6,7 @@ package hydra
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,8 @@ const (
 type Verdict struct {
 	Class  Class
 	Detail string
+	// Unreachable: Hydra gave no answer, so this says nothing.
+	Unreachable bool
 }
 
 // Client is a budget-limited Hydra API client. The budget (MaxLookups) is
@@ -43,8 +46,10 @@ type Client struct {
 	// CheckCommand, if set, is suggested (plus a pname) wherever the lookup
 	// could not settle it.
 	CheckCommand string
+	RetryPause   time.Duration
 	lookups      int
 	running      map[string]int // output hash -> build
+	down         bool           // it failed three times in a row
 }
 
 func (c *Client) client() *http.Client {
@@ -120,7 +125,10 @@ func (c *Client) Verdict(ctx context.Context, pname, drv, out, system string) Ve
 	}
 	c.lookups++
 	// "No job" leads to the baseline, so it takes an answer to every question.
-	unreachable := Verdict{Class: Inconclusive, Detail: "Hydra unreachable" + c.checkHint(attrs[0])}
+	unreachable := Verdict{Class: Inconclusive, Unreachable: true, Detail: "Hydra unreachable" + c.checkHint(attrs[0])}
+	if c.down {
+		return unreachable
+	}
 
 	project, jobsetName := splitJobset(c.Jobset)
 	prefix := "nixpkgs."
@@ -133,6 +141,7 @@ func (c *Client) Verdict(ctx context.Context, pname, drv, out, system string) Ve
 	for _, attr := range attrs {
 		builds, err := c.latestBuilds(ctx, project, jobsetName, prefix+attr+"."+system)
 		if err != nil {
+			c.down = true
 			return unreachable
 		}
 		same := false
@@ -281,7 +290,31 @@ func (c *Client) buildOutputs(ctx context.Context, id int) ([]string, error) {
 	return out, nil
 }
 
+// getJSON tries three times: one failure among hundreds of requests is common,
+// and would be taken for Hydra being down.
 func (c *Client) getJSON(ctx context.Context, url string, v interface{}) error {
+	var err error
+	for try := range 3 {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(c.RetryPause):
+			}
+		}
+		err = c.getJSONOnce(ctx, url, v)
+		if status := httpStatus(0); err == nil || errors.As(err, &status) && status < 500 && status != 429 {
+			return err
+		}
+	}
+	return err
+}
+
+type httpStatus int
+
+func (s httpStatus) Error() string { return fmt.Sprintf("hydra: HTTP %d", int(s)) }
+
+func (c *Client) getJSONOnce(ctx context.Context, url string, v interface{}) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -295,7 +328,7 @@ func (c *Client) getJSON(ctx context.Context, url string, v interface{}) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("hydra: %s: HTTP %d", url, resp.StatusCode)
+		return httpStatus(resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

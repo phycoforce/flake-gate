@@ -25,6 +25,7 @@ import (
 	"github.com/phycoforce/flake-gate/internal/lockfile"
 	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/policy"
+	"github.com/phycoforce/flake-gate/internal/probe"
 	"github.com/phycoforce/flake-gate/internal/update"
 	"github.com/phycoforce/flake-gate/internal/workspace"
 )
@@ -136,7 +137,7 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 		return 1, err
 	}
 	defer scratch.Close()
-	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait)}
+	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait), probe: probe.Client{RetryPause: retryPause}}
 	pins, err := c.Pins()
 	if errors.Is(err, fs.ErrNotExist) {
 		return 1, errors.New("flake.lock is missing or not tracked by git - run: nix flake lock && git add flake.lock")
@@ -298,6 +299,7 @@ type candidate struct {
 	pol      policy.Compiled
 	ci       bool
 	patience *patience
+	probe    probe.Client
 }
 
 func (c *candidate) Pins() (map[string]string, error) {
@@ -341,23 +343,42 @@ func isHere(toplevel string) bool {
 	return err == nil && path.Clean(ref) == "." && !params.Has("dir") && !params.Has("ref") && !params.Has("rev")
 }
 
-var rateLimit = regexp.MustCompile(`API rate limit exceeded|using cached version`)
+var (
+	// GitHub also says 403 when it refuses for good, so the words decide.
+	rateLimit = regexp.MustCompile(`(?i)rate limit|unable to download 'https://api\.github\.com/[^']*': HTTP error 429`)
+	errorLine = regexp.MustCompile(`(?m)^\s*error: .*$`)
+	// Nix goes on with what it fetched last time, and exits 0.
+	oldCopy = regexp.MustCompile(`using cached version|could not update local clone`)
+)
 
 func (c *candidate) Bump(ctx context.Context, inputs []string) error {
 	out, err := nixexec.FlakeUpdate(ctx, c.Dir, c.pol.Toplevel, inputs, c.pol.AcceptFlakeConfig, os.Stderr)
-	if rateLimit.MatchString(out) {
+	switch {
+	case rateLimit.MatchString(out):
 		return update.ErrRateLimited
+	case err == nil && oldCopy.MatchString(out):
+		return errors.New("nix could not reach it and used an old copy")
+	case err != nil:
+		if said := errorLine.FindAllString(out, -1); len(said) > 0 {
+			return fmt.Errorf("%w, %s", err, strings.TrimSpace(said[len(said)-1]))
+		}
 	}
 	return err
 }
 
+// Readable fails if nix cannot make sense of the flake as it is, which no
+// input is to blame for.
+func (c *candidate) Readable(ctx context.Context) error {
+	return nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig)
+}
+
 func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, error) {
 	fmt.Printf(">> gate [%s]: flake-gate\n", label)
-	j := c.gate(ctx)
+	j := c.gate(ctx, label)
 	if j.Verdict != gate.Pass {
 		return j, nil
 	}
-	judged, err := os.ReadFile(filepath.Join(c.Dir, "flake.lock"))
+	judged, err := c.State()
 	if err != nil {
 		return j, err
 	}
@@ -376,23 +397,26 @@ func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, 
 			return update.Judgement{Verdict: gate.Violation, Reason: check.Name + " failed", FromCheck: true}, nil
 		}
 	}
-	// A check that regenerates flake.nix can make nix lock an input again. What
-	// gets saved is that lock, so that is the one that has to pass.
-	after, err := os.ReadFile(filepath.Join(c.Dir, "flake.lock"))
-	if err != nil {
+	// A check may regenerate files, or make nix lock an input again. That is
+	// what gets saved, so that is what has to pass.
+	if after, err := c.State(); err != nil || after == judged {
 		return j, err
 	}
-	if !bytes.Equal(judged, after) {
-		fmt.Printf(">> gate [%s]: flake-gate again, a check changed flake.lock\n", label)
-		return c.gate(ctx), nil
+	if err := c.Stage(); err != nil {
+		return j, err
 	}
-	return j, nil
+	fmt.Printf(">> gate [%s]: flake-gate again, a check changed files\n", label)
+	return c.gate(ctx, label), nil
 }
 
 // gate runs flake-gate check on the candidate.
-func (c *candidate) gate(ctx context.Context) update.Judgement {
-	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol})
+func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
+	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol, Probe: &c.probe, CI: c.ci})
 	j := update.Judgement{Verdict: res.Verdict}
+	if res.Refused != "" && label != update.CurrentLock {
+		// The other inputs may not need that cache.
+		return update.Judgement{Verdict: gate.Violation, Reason: "signed with a key nix does not trust: " + res.Refused + " - see the run log"}
+	}
 	switch res.Verdict {
 	case gate.CannotJudge:
 		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr

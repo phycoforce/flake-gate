@@ -27,6 +27,8 @@ type Workspace interface {
 	Bump(ctx context.Context, inputs []string) error
 	// Judge runs the gate and then the repo's own checks on the candidate.
 	Judge(ctx context.Context, label string) (Judgement, error)
+	// Readable fails if the flake itself is broken.
+	Readable(ctx context.Context) error
 	// Save makes the candidate the last good state; Restore returns to it.
 	Save() error
 	Restore() error
@@ -147,7 +149,9 @@ func (r *run) update(targets []string) (*Judgement, error) {
 	if err := r.bump(targets); errors.Is(err, ErrRateLimited) {
 		return rateLimited("while resolving inputs"), nil
 	} else if err != nil {
-		return nil, fmt.Errorf("batch bump failed to resolve: %w", err)
+		if stop, err := r.holdUnfetchable(targets, err); stop != nil || err != nil {
+			return stop, err
+		}
 	}
 	pins, err := r.ws.Pins()
 	if err != nil {
@@ -159,7 +163,7 @@ func (r *run) update(targets []string) (*Judgement, error) {
 		}
 	}
 	if len(r.moved) == 0 {
-		r.logf(">> flake-update: every requested input is already at its tip; nothing to verify.")
+		r.logf(">> flake-update: every input that could be fetched is already at its tip; nothing to verify.")
 		return nil, r.ws.Restore()
 	}
 
@@ -193,12 +197,77 @@ func (r *run) update(targets []string) (*Judgement, error) {
 		if err := r.ws.Restore(); err != nil { // checks write files
 			return nil, err
 		}
-		if j.Verdict == nixplan.Violation {
+		switch j.Verdict {
+		case nixplan.CannotJudge:
+			return &j, nil
+		case nixplan.Violation:
 			r.current = j.Reason
 			return nil, nil
 		}
 	}
 	return nil, r.combine()
+}
+
+// holdUnfetchable follows a batch that could not be fetched. It holds the
+// inputs that cannot be on their own, and bumps the others. If none can, that
+// is an outage and not the inputs' fault.
+func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error) {
+	if r.ctx.Err() != nil {
+		return nil, r.ctx.Err()
+	}
+	if err := r.ws.Restore(); err != nil {
+		return nil, err
+	}
+	if err := r.ws.Readable(r.ctx); err != nil {
+		return nil, fmt.Errorf("nix cannot read this flake: %w", err)
+	}
+	r.logf(">> flake-update: could not fetch every input (see above) - trying them one at a time")
+	var rest []string
+	for _, name := range targets {
+		if err := r.ws.Restore(); err != nil {
+			return nil, err
+		}
+		switch err := r.bump([]string{name}); {
+		case errors.Is(err, ErrRateLimited):
+			return rateLimited("while resolving inputs"), nil
+		case r.ctx.Err() != nil:
+			return nil, r.ctx.Err()
+		case err != nil:
+			r.logf(">> flake-update: HOLD %s: %s", name, notFetched)
+			r.results[name] = Input{Name: name, Status: Held, Reason: notFetched}
+		default:
+			rest = append(rest, name)
+		}
+	}
+	if err := r.ws.Restore(); err != nil {
+		return nil, err
+	}
+	if len(rest) == 0 {
+		return &Judgement{
+			Verdict: nixplan.CannotJudge,
+			Reason:  "no input could be fetched (" + batch.Error() + "). If this is not an outage, check the address of the input and your access to it",
+		}, nil
+	}
+	// Every candidate still has the held ones at their old version. If nix
+	// cannot get that either, nothing can be judged.
+	j, err := r.judge(CurrentLock)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.ws.Restore(); err != nil {
+		return nil, err
+	}
+	if j.Verdict == nixplan.CannotJudge {
+		return &j, nil
+	}
+	if err := r.bump(rest); r.ctx.Err() != nil {
+		return nil, r.ctx.Err()
+	} else if errors.Is(err, ErrRateLimited) {
+		return rateLimited("while resolving inputs"), nil
+	} else if err != nil {
+		return nil, fmt.Errorf("could not fetch %s together, though each can be on its own: %w", join(rest), err)
+	}
+	return nil, nil
 }
 
 // with lists the moved inputs of one status.

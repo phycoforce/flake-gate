@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/phycoforce/flake-gate/internal/cachetest"
 	"github.com/phycoforce/flake-gate/internal/gate"
 	"github.com/phycoforce/flake-gate/internal/policy"
 )
@@ -30,9 +31,12 @@ func newOutage(t *testing.T, downFor int64, schema string) outage {
 	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if seen.Add(1) <= downFor {
 			w.WriteHeader(502)
-		} else if err := os.WriteFile(up, nil, 0o644); err != nil {
+			return
+		}
+		if err := os.WriteFile(up, nil, 0o644); err != nil {
 			t.Error(err)
 		}
+		cachetest.Answer(w, r, cachetest.Everything)
 	}))
 	t.Cleanup(cache.Close)
 	if downFor == 0 {

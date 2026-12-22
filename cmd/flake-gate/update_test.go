@@ -10,13 +10,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/phycoforce/flake-gate/internal/cachetest"
 	"github.com/phycoforce/flake-gate/internal/policy"
+	"github.com/phycoforce/flake-gate/internal/update"
 	"github.com/phycoforce/flake-gate/internal/workspace"
 )
 
@@ -99,11 +102,7 @@ func newRig(t *testing.T, unserved ...string) *updateRig {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		for _, u := range unserved {
-			if strings.HasSuffix(req.URL.Path, "/0000000000000000000000000000000"+u+".narinfo") {
-				w.WriteHeader(404)
-			}
-		}
+		cachetest.Answer(w, req, func(hash string) bool { return !slices.Contains(unserved, strings.TrimLeft(hash, "0")) })
 	}))
 	t.Cleanup(cache.Close)
 	r.pol = policy.Policy{
@@ -497,5 +496,59 @@ func TestExecuteUpdate_RefusesAToplevelThatIsNotTheCopy(t *testing.T) {
 	}
 	if calls := slurp(r.log); calls != "" || r.state(t) != "old old old" {
 		t.Errorf("lock %s, nix was called:\n%s", r.state(t), calls)
+	}
+}
+
+// A check can regenerate more than flake.lock. All of it is written back, so
+// all of it has to be judged.
+func TestExecuteUpdate_JudgesWhatAChecksWrote(t *testing.T) {
+	r := newRig(t, "z")
+	// The plan follows a file the check writes.
+	nix := filepath.Join(filepath.Dir(r.log), "nix")
+	stub := strings.Replace(slurp(nix), `[ -n "$moved" ] || exit 0`, `[ ! -e packages.nix ] || moved=$(cat packages.nix); [ -n "$moved" ] || exit 0`, 1)
+	if err := os.WriteFile(nix, []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.pol.Update.Checks = []policy.Check{{Name: "codegen", Run: `grep -q '"b-node".*new' flake.lock && echo z >packages.nix || :`}}
+	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	if got := r.state(t); got != "new old new" {
+		t.Errorf("lock = %s, want b held: what it makes the check write needs a compile", got)
+	}
+	if _, err := os.Stat(filepath.Join(r.repo, "packages.nix")); err == nil {
+		t.Error("packages.nix was written although it was never accepted")
+	}
+}
+
+// Nix goes on with an old copy and exits 0 when it cannot reach an input.
+func TestBump_WhatNixSaysDecides(t *testing.T) {
+	r := newRig(t)
+	pol, err := r.pol.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &candidate{Scratch: &workspace.Scratch{Dir: r.repo}, pol: pol}
+	for says, want := range map[string]string{
+		"updated": "",
+		"warning: error: unable to download 'https://api.github.com/repos/a/b/commits/HEAD': HTTP error 403\n\n response body:\n\n {\"message\":\"API rate limit exceeded for 1.2.3.4\"}; using cached version": "limited",
+		"error: unable to download 'https://api.github.com/x': HTTP error 403\n\n response body:\n\n You have exceeded a secondary rate limit.":                                                                 "limited",
+		"warning: error: unable to download 'https://api.github.com/x': HTTP error 403\n\n response body:\n\n Resource protected by organization SAML enforcement; using cached version":                        "old copy",
+		"error: unable to download 'https://api.github.com/x': HTTP error 429":                                                                                                                                  "limited",
+		"API rate limit exceeded for 1.2.3.4": "limited",
+		"warning: error: unable to download 'https://example.org/x.tar.gz': HTTP error 404; using cached version":        "old copy",
+		"warning: could not update local clone of Git repository 'https://h/x'; continuing with the most recent version": "old copy",
+	} {
+		t.Setenv("STUB_UPDATE_SAYS", says)
+		err := c.Bump(context.Background(), []string{"a"})
+		got := ""
+		if errors.Is(err, update.ErrRateLimited) {
+			got = "limited"
+		} else if err != nil {
+			got = "old copy"
+		}
+		if got != want {
+			t.Errorf("%s: %v, want %q", says, err, want)
+		}
 	}
 }

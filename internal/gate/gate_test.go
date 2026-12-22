@@ -1,19 +1,23 @@
 package gate
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/phycoforce/flake-gate/internal/baseline"
+	"github.com/phycoforce/flake-gate/internal/cachetest"
 	"github.com/phycoforce/flake-gate/internal/hydra"
+	"github.com/phycoforce/flake-gate/internal/nixconf"
 	"github.com/phycoforce/flake-gate/internal/policy"
 	"github.com/phycoforce/flake-gate/internal/probe"
 )
@@ -124,8 +128,8 @@ func drvJSON(basename, extraEnv, extraStructured, system, outPath string) string
 func allUpServer(t *testing.T, narinfoStatus int) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "nix-cache-info") {
-			w.WriteHeader(200)
+		if narinfoStatus == 200 || strings.HasSuffix(r.URL.Path, "nix-cache-info") {
+			cachetest.Answer(w, r, cachetest.Everything)
 			return
 		}
 		w.WriteHeader(narinfoStatus)
@@ -622,16 +626,16 @@ func TestRun_PolicyCacheNixWillNotUse(t *testing.T) {
 		[]byte(drvJSON(path.Base(keys[1]), "", "", "", tolerated+"-tolerated-pkg-1.0")),
 	}
 	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, ".narinfo") && !strings.Contains(r.URL.Path, served) {
-			w.WriteHeader(404)
-		}
+		cachetest.Answer(w, r, func(h string) bool { return h == served })
 	}))
 	defer cache.Close()
 	run := func(warning string, maxBuilds int, nixHas []string, writeBaseline bool) Result {
 		return Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
 			PlanText: warning + plan, DerivationShowDocs: docs, WriteBaseline: writeBaseline,
 			Baseline: baseline.Load("tolerated-pkg\n"), Policy: testPolicy(t, []string{cache.URL}, maxBuilds, 25),
-			NixSubstituters: func() []string { return nixHas },
+			NixConfig: func() (nixconf.Sources, bool) {
+				return nixconf.Sources{Client: nixconf.Settings{"substituters": nixHas}}, true
+			},
 		})
 	}
 
@@ -653,11 +657,128 @@ func TestRun_PolicyCacheNixWillNotUse(t *testing.T) {
 			t.Errorf("write-baseline hands nix its substituters: Verdict = %d, want Pass: %v", res.Verdict, res.Stderr)
 		}
 	}
-	if res := run("", 2000, nil, false); res.Verdict != Pass {
-		t.Errorf("no refusal: Verdict = %d, want Pass: %v", res.Verdict, res.Stderr)
+	// Nix says nothing about a cache it never heard of, or was not allowed to use.
+	for _, warning := range []string{"", "warning: ignoring untrusted substituter '" + cache.URL + "', you are not a trusted user.\n"} {
+		res := run(warning, 2000, []string{"https://cache.nixos.org/"}, false)
+		if joined := strings.Join(res.Stderr, "\n"); res.Verdict != CannotJudge || !res.Permanent || !strings.Contains(joined, "nix does not use "+cache.URL) || !strings.Contains(joined, "served-pkg") {
+			t.Errorf("%q: Verdict = %d, Permanent = %v: %s", warning, res.Verdict, res.Permanent, joined)
+		}
+	}
+	if res := run("", 2000, []string{cache.URL}, false); res.Verdict != Pass || len(res.Stderr) != 0 {
+		t.Errorf("nix uses the cache: Verdict = %d, want a silent Pass: %v", res.Verdict, res.Stderr)
 	}
 	if res := run("", 1, nil, false); res.Verdict != CannotJudge || res.Permanent {
 		t.Errorf("over the cap without a refusal must stay retryable: %d %v", res.Verdict, res.Permanent)
+	}
+}
+
+// The cases around a cache nix does not have in nix.conf.
+func TestRun_WhoUsesTheCache(t *testing.T) {
+	const name = "served-pkg-1.0"
+	plan := buildPlan(name)
+	docs := [][]byte{[]byte(drvJSON(path.Base(strings.Fields(plan[strings.Index(plan, "\n"):])[0]), "", "", "", hash32("out")+"-"+name))}
+	cache := allUpServer(t, 200)
+	asks := nixconf.Settings{"extra-substituters": {cache.URL}}
+	for what, c := range map[string]struct {
+		warning   string
+		elsewhere bool
+		config    nixconf.Sources
+		unknown   bool
+		want      Verdict
+		says      string
+	}{
+		"nix.conf has it, with options":     {config: nixconf.Sources{Client: nixconf.Settings{"substituters": {cache.URL + "/?priority=3"}}}, want: Pass},
+		"the flake asks for it, and may":    {config: nixconf.Sources{Flake: asks}, want: Pass},
+		"the flake asks for it, unheard":    {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks}, want: CannotJudge, says: "set acceptFlakeConfig"},
+		"the daemon does not trust us":      {config: nixconf.Sources{Flake: asks, Untrusted: true}, want: CannotJudge, says: "nix does not use"},
+		"allowed, but nobody asks for it":   {config: nixconf.Sources{Client: nixconf.Settings{"trusted-substituters": {cache.URL}}}, want: CannotJudge, says: "nix does not use"},
+		"the system is for another machine": {elsewhere: true, want: Pass, says: "-- flake-gate: nix does not use " + cache.URL + " on this machine. Counted as cached because the policy lists it: served-pkg"},
+		"nix does not say what it uses":     {unknown: true, want: Pass},
+		"the toplevel is another flake":     {config: nixconf.Sources{FlakeUnknown: true}, want: Pass},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText: c.warning + plan, DerivationShowDocs: docs, Policy: testPolicy(t, []string{cache.URL}, 2000, 25), Elsewhere: c.elsewhere,
+			NixConfig: func() (nixconf.Sources, bool) { return c.config, !c.unknown },
+		})
+		joined := strings.Join(res.Stderr, "\n")
+		if res.Verdict != c.want || !strings.Contains(joined, c.says) || c.says == "" && joined != "" {
+			t.Errorf("%s: Verdict = %d, want %d: %s", what, res.Verdict, c.want, joined)
+		}
+	}
+}
+
+// The plan counts what a cache has or had, whoever signed it.
+func TestRun_WhatIsWrongWithTheFetchList(t *testing.T) {
+	plan := "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n  /nix/store/" + hash32("fetched") + "-big-browser-1.0\n"
+	has, empty := allUpServer(t, 200).URL, allUpServer(t, 404).URL
+	uses := func(subs ...string) nixconf.Sources {
+		return nixconf.Sources{RequireSigs: true, Client: nixconf.Settings{"substituters": subs, "trusted-public-keys": {"k:x"}}}
+	}
+	with := func(s nixconf.Sources, f func(*nixconf.Sources)) nixconf.Sources { f(&s); return s }
+	for what, c := range map[string]struct {
+		config        nixconf.Sources
+		writeBaseline bool
+		want          Verdict
+		permanent     bool
+		says          string
+		policy        string
+	}{
+		"nobody signed it":                               {config: uses(has), want: CannotJudge, permanent: true, says: "nix trusts no key of " + has + " (signed by nobody), and would compile the 1 path(s) it plans to fetch from there: big-browser"},
+		"not a cache of the policy":                      {config: uses(empty, has), want: CannotJudge, permanent: true, says: "nix trusts no key of " + has},
+		"the cache dropped it":                           {config: uses(empty), want: Pass, says: "-- flake-gate: could not confirm 1 path(s) nix plans to fetch"},
+		"the daemon ignores us":                          {config: with(uses(has), func(s *nixconf.Sources) { s.Untrusted, s.Daemon = true, nixconf.Settings{"substituters": {empty}} }), want: CannotJudge, permanent: true, says: "the nix daemon does not let this user add caches", policy: has},
+		"the daemon ignores us, but it may be somewhere": {config: with(uses(has), func(s *nixconf.Sources) { s.Untrusted, s.Daemon = true, nixconf.Settings{"substituters": {empty}} }), want: Pass, says: "could not confirm 1 path(s)"},
+		"a cache does not answer":                        {config: uses("http://127.0.0.1:1"), want: Pass, says: "could not confirm 1 path(s)"},
+		"refused, and another is down":                   {config: uses(has, "http://127.0.0.1:1"), want: CannotJudge, says: "Another cache did not answer"},
+		"a cache not on the web":                         {config: uses("s3://x"), want: Pass, says: "could not confirm 1 path(s)"},
+		"the toplevel is elsewhere":                      {config: with(uses(has), func(s *nixconf.Sources) { s.NoSigCheck = "of this" }), want: Pass, says: "-- flake-gate: signatures were not checked, because of this."},
+		"signatures are not needed":                      {config: with(uses(has), func(s *nixconf.Sources) { s.RequireSigs = false }), want: Pass},
+		"measuring":                                      {config: uses(has), writeBaseline: true, want: Pass},
+	} {
+		res := Run(context.Background(), &probe.Client{RetryPause: 1}, stubHydraClient(), Input{
+			PlanText: plan, Policy: testPolicy(t, []string{cmp.Or(c.policy, empty)}, 2000, 25), WriteBaseline: c.writeBaseline, Elsewhere: true, Cold: true,
+			NixConfig: func() (nixconf.Sources, bool) { return c.config, true },
+		})
+		joined := strings.Join(res.Stderr, "\n")
+		if res.Verdict != c.want || res.Permanent != c.permanent || !strings.Contains(joined, c.says) || c.says == "" && joined != "" {
+			t.Errorf("%s: Verdict = %d, Permanent = %v: %s", what, res.Verdict, res.Permanent, joined)
+		}
+	}
+}
+
+// One output in a cache is no use to a build that needs another.
+func TestRun_CacheWithSomeOutputsOnly(t *testing.T) {
+	plan := buildPlan("split-1.0")
+	key := path.Base(strings.Fields(plan[strings.Index(plan, "\n"):])[0])
+	out, dev := hash32("splitout"), hash32("splitdev")
+	doc := `{"version":4,"derivations":{"` + key + `":{"system":"x86_64-linux","outputs":{"dev":{"path":"` + dev + `-split-1.0-dev"},"out":{"path":"` + out + `-split-1.0"}}}}}`
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cachetest.Answer(w, r, func(h string) bool { return h == out })
+	}))
+	defer cache.Close()
+	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+		PlanText: plan, DerivationShowDocs: [][]byte{[]byte(doc)}, Policy: testPolicy(t, []string{cache.URL}, 2000, 25),
+	})
+	if res.Verdict != Violation || len(res.Violations) != 1 || res.Violations[0].Out != dev+"-split-1.0-dev" {
+		t.Errorf("Verdict = %d, violations %+v, want the missing dev output", res.Verdict, res.Violations)
+	}
+}
+
+// What Hydra was not asked about, or did not answer, may have failed for now.
+func TestRun_WriteBaselineTakesAnAnswerFromHydra(t *testing.T) {
+	plan := buildPlan("unfree-1.0")
+	docs := [][]byte{[]byte(drvJSON(path.Base(strings.Fields(plan[strings.Index(plan, "\n"):])[0]), "", "", "", hash32("o")+"-unfree-1.0"))}
+	run := func(maxLookups int) Result {
+		return Run(context.Background(), noopProbeClient(), &hydra.Client{BaseURL: "http://127.0.0.1:1", Jobset: "nixos/unstable", MaxLookups: maxLookups}, Input{
+			PlanText: plan, DerivationShowDocs: docs, WriteBaseline: true, Policy: testPolicy(t, []string{allUpServer(t, 404).URL}, 2000, 25),
+		})
+	}
+	res := run(10)
+	if joined := strings.Join(res.Stderr, "\n"); res.Verdict != CannotJudge || res.Permanent || res.Summary != "" || !strings.Contains(joined, "Hydra does not answer") || !strings.Contains(joined, "set hydra.maxLookups to 0") {
+		t.Errorf("Verdict = %d, Permanent = %v, Summary %q: %s", res.Verdict, res.Permanent, res.Summary, joined)
+	}
+	if res := run(0); res.Verdict != Pass || !slices.Equal(res.MeasuredUnserved, []string{"unfree"}) {
+		t.Errorf("told not to ask: Verdict = %d, measured %v", res.Verdict, res.MeasuredUnserved)
 	}
 }
 
@@ -747,7 +868,7 @@ func TestRun_WriteBaselineMode_MeasuresWithoutTolerateOrViolation(t *testing.T) 
 	key := firstKey(plan)
 	docs := []byte(drvJSON(key, "", "", "", hash32("outwb")+"-freshly-unserved-pkg-1.0"))
 	srv := allUpServer(t, 404)
-	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+	res := Run(context.Background(), noopProbeClient(), &hydra.Client{}, Input{
 		PlanText: plan, NixRC: 0, DerivationShowDocs: [][]byte{docs},
 		Policy: testPolicy(t, []string{srv.URL}, 2000, 25), WriteBaseline: true,
 	})

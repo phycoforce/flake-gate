@@ -382,3 +382,28 @@ func TestClose(t *testing.T) {
 		t.Error("the scratch copy was left behind")
 	}
 }
+
+// State is asked for while checks run, and some of them look at git diff.
+func TestState_LeavesTheIndexAlone(t *testing.T) {
+	src := repo(t)
+	s := open(t, src)
+	before, err := s.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, "x", s.Dir, "new")
+	was := status(t, s.Dir)
+	after, err := s.State()
+	if err != nil || after == before {
+		t.Errorf("a new file does not change the state: %v", err)
+	}
+	if got := status(t, s.Dir); got != was || !strings.Contains(got, "?? new") {
+		t.Errorf("status was\n%s\nis\n%s", was, got)
+	}
+	if err := s.Stage(); err != nil || strings.Contains(status(t, s.Dir), "?? new") {
+		t.Errorf("new is not staged: %v", err)
+	}
+	if again, _ := s.State(); again != after {
+		t.Error("staging changed the state")
+	}
+}

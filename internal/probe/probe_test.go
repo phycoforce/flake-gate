@@ -4,14 +4,21 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/phycoforce/flake-gate/internal/cachetest"
 )
 
 func narinfoServer(t *testing.T, status int) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if status == 200 {
+			cachetest.Answer(w, r, cachetest.Everything)
+			return
+		}
 		w.WriteHeader(status)
 	}))
 	t.Cleanup(srv.Close)
@@ -60,16 +67,16 @@ func TestProbe_FirstInOrderWinsEvenIfSlower(t *testing.T) {
 	// commands rely on that determinism.
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(50 * time.Millisecond)
-		w.WriteHeader(200)
+		cachetest.Answer(w, r, cachetest.Everything)
 	}))
 	defer slowSrv.Close()
 	fastSrv := narinfoServer(t, 200)
 
 	c := &Client{ProbeTimeout: 2 * time.Second}
 	results := c.Probe(context.Background(), []Candidate{
-		{Drv: "h1-foo.drv", Out: "abcdef0123456789-foo", System: "x86_64-linux"},
+		{Drv: "h1-foo.drv", Outs: []string{"abcdef0123456789-foo"}, System: "x86_64-linux"},
 	}, []string{slowSrv.URL, fastSrv.URL})
-	if !results[0].Served || results[0].Sub != slowSrv.URL {
+	if !results[0].Served || !slices.Equal(results[0].Subs, []string{slowSrv.URL}) {
 		t.Fatalf("expected the FIRST substituter in list order to win even though slower, got %+v", results[0])
 	}
 }
@@ -78,7 +85,7 @@ func TestProbe_UnservedWhenAllDown(t *testing.T) {
 	down1, down2 := narinfoServer(t, 404), narinfoServer(t, 500)
 	c := &Client{ProbeTimeout: time.Second}
 	results := c.Probe(context.Background(), []Candidate{
-		{Drv: "h1-foo.drv", Out: "abcdef0123456789-foo", System: "x86_64-linux"},
+		{Drv: "h1-foo.drv", Outs: []string{"abcdef0123456789-foo"}, System: "x86_64-linux"},
 	}, []string{down1.URL, down2.URL})
 	if results[0].Served {
 		t.Fatalf("expected UNSERVED when every substituter answers non-200, got %+v", results[0])
@@ -89,9 +96,9 @@ func TestProbe_SecondSubstituterServesWhenFirstMisses(t *testing.T) {
 	miss, hit := narinfoServer(t, 404), narinfoServer(t, 200)
 	c := &Client{ProbeTimeout: time.Second}
 	results := c.Probe(context.Background(), []Candidate{
-		{Drv: "h1-foo.drv", Out: "abcdef0123456789-foo", System: "x86_64-linux"},
+		{Drv: "h1-foo.drv", Outs: []string{"abcdef0123456789-foo"}, System: "x86_64-linux"},
 	}, []string{miss.URL, hit.URL})
-	if !results[0].Served || results[0].Sub != hit.URL {
+	if !results[0].Served || !slices.Equal(results[0].Subs, []string{hit.URL}) {
 		t.Fatalf("got %+v, want served by the 2nd substituter", results[0])
 	}
 }
@@ -103,7 +110,7 @@ func TestProbe_ReturnsExactlyOneResultPerCandidate(t *testing.T) {
 	n := 50
 	cands := make([]Candidate, n)
 	for i := range cands {
-		cands[i] = Candidate{Drv: "h-pkg.drv", Out: "abcdef0123456789-pkg", System: "x86_64-linux"}
+		cands[i] = Candidate{Drv: "h-pkg.drv", Outs: []string{"abcdef0123456789-pkg"}, System: "x86_64-linux"}
 	}
 	c := &Client{ProbeTimeout: time.Second, Concurrency: 8}
 	if results := c.Probe(context.Background(), cands, []string{srv.URL}); len(results) != n {
@@ -120,7 +127,7 @@ func TestProbe_HashExtraction(t *testing.T) {
 	defer srv.Close()
 	c := &Client{ProbeTimeout: time.Second}
 	c.Probe(context.Background(), []Candidate{
-		{Drv: "h1-foo.drv", Out: "abcdef0123456789abcdef0123456789-foo-1.2.3", System: "x86_64-linux"},
+		{Drv: "h1-foo.drv", Outs: []string{"abcdef0123456789abcdef0123456789-foo-1.2.3"}, System: "x86_64-linux"},
 	}, []string{srv.URL})
 	want := "/abcdef0123456789abcdef0123456789.narinfo"
 	if got := gotPath.Load().(string); got != want {
@@ -145,7 +152,7 @@ func TestProbe_ConcurrencyBound(t *testing.T) {
 	defer srv.Close()
 	cands := make([]Candidate, 40)
 	for i := range cands {
-		cands[i] = Candidate{Drv: "h-pkg.drv", Out: "abcdef0123456789-pkg", System: "x86_64-linux"}
+		cands[i] = Candidate{Drv: "h-pkg.drv", Outs: []string{"abcdef0123456789-pkg"}, System: "x86_64-linux"}
 	}
 	c := &Client{ProbeTimeout: time.Second, Concurrency: 4}
 	c.Probe(context.Background(), cands, []string{srv.URL})
