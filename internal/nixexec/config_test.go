@@ -204,7 +204,61 @@ func TestNetrcFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if got := NetrcFile(context.Background(), dir, []string{"--impure", "--option", "netrc-file", "/n"}); got != "/config show netrc-file --option netrc-file /n --log-format raw" {
+	if got := NetrcFile(context.Background(), dir, []string{"--impure", "--option", "netrc-file", "/n"}); got != "/config show netrc-file --option netrc-file /n --extra-experimental-features nix-command --log-format raw" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// The user may only have switched it on for nix build, in the arguments after --.
+func TestDerivationShow_SwitchesTheCommandOn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\necho \"$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if docs, err := DerivationShow(context.Background(), dir, "/s", []string{"/a.drv", "/b.drv"}, 1); err != nil || len(docs) != 2 || string(docs[1]) != "derivation show --store /s /b.drv --extra-experimental-features nix-command --log-format raw\n" {
+		t.Errorf("got %q, %v", docs, err)
+	}
+}
+
+// Nix and Lix each have words for it, and Nix 2.36 may add a reason.
+func TestDryRunPlan_AFeatureIsOff(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$STUB_SAYS\" >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for said, want := range map[string]string{
+		"error: experimental Nix feature 'nix-command' is disabled; add '--extra-experimental-features nix-command' to enable it":                                                                      "nix-command",
+		"error: experimental Lix feature 'flakes' is disabled; use '--extra-experimental-features flakes' to override":                                                                                 "flakes",
+		"error: experimental Nix feature 'flakes' is disabled (for a reason); add '--extra-experimental-features flakes' to enable it":                                                                 "flakes",
+		"warning: Ignoring setting 'accept-flake-config' because experimental feature 'flakes' is not enabled\nerror: experimental Nix feature 'nix-command' is disabled; add '--extra-expe' to do so": "nix-command",
+		// The flake is to blame for all of these.
+		"error: experimental Nix feature 'pipe-operators' is disabled; add '--extra-experimental-features pipe-operators' to enable it":        "",
+		"warning: Ignoring setting 'accept-flake-config' because experimental feature 'flakes' is not enabled\nerror: attribute 'x' missing":   "",
+		"trace: experimental Nix feature 'flakes' is disabled\nerror: broken":                                                                  "",
+		"error: Cannot build 'x'.\n       Last 1 log lines:\n       > error: experimental Nix feature 'nix-command' is disabled; add it":       "",
+		"error: experimental Nix feature 'nix-command' is disabled; add it\nerror: a program that the flake runs said that, and this is worse": "",
+	} {
+		t.Setenv("STUB_SAYS", said)
+		_, rc, err := DryRunPlan(context.Background(), DryRunOptions{Dir: dir})
+		var off FeatureOff
+		if errors.As(err, &off); string(off) != want || want == "" && (rc != 1 || err != nil) {
+			t.Errorf("%s:\n got rc %d, err %v, want %q", said, rc, err, want)
+		}
+	}
+	const add = "add this line at the end of your nix.conf, usually ~/.config/nix/nix.conf: extra-experimental-features = nix-command flakes"
+	t.Setenv("NIX_CONFIG", "extra-access-tokens = github.com=x")
+	if got := FeatureOff("nix-command").Next(); got != add {
+		t.Errorf("got %q", got)
+	}
+	t.Setenv("NIX_CONFIG", "experimental-features = nix-command")
+	if got := FeatureOff("nix-command").Next(); got != strings.Replace(add, "your nix.conf, usually ~/.config/nix/nix.conf", "$NIX_CONFIG, which wins over nix.conf", 1) {
+		t.Errorf("got %q, though $NIX_CONFIG wins over the file", got)
+	}
+	t.Setenv("NIX_CONFIG", "")
+	// The flake can do that too, if nix accepts its settings.
+	if got := FeatureOff("flakes").Next(); !strings.Contains(got, "the flake's nixConfig") || !strings.HasSuffix(got, add) {
 		t.Errorf("got %q", got)
 	}
 }

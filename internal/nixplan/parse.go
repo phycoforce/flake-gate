@@ -65,6 +65,10 @@ var (
 	// A machine that restricts namespaces, maybe one that builds for this one. Nix and Lix
 	// each say it in several ways.
 	reNoNamespaces = regexp.MustCompile(`^\s*(?:● )?error: (?:build of '[^']*' on '[^']*' failed: error: )?(?:(?:Sandboxing is enabled due to [^,]*, but )?this system does not support the kernel namespaces|cannot perform a sandboxed build because user namespaces are not )`)
+	// Nix tests for no more than that beforehand. This is what it says if anything else is
+	// forbidden that a sandbox needs, or if what sets one up cannot start or is killed.
+	reNotStarted = regexp.MustCompile(`^\s*(?:● )?error: (?:build of '[^']*' on '[^']*' failed: error: )?((?:unable to fork|fork failed|clone\(\) failed|setns\(\w+\)|cannot set (?:host|domain) name|set[ug]id failed|opening pseudoterminal master|unsharing (?:mount|cgroup) namespace|cannot pivot old root directory onto .*|unable to load seccomp BPF program|helper check-namespace-support failed|failed to run vfork child): .*|unable to start build process.*|vfork child unexpectedly did not produce a value|unexpected EOF reading a line|reading a line: Input/output error|Resource temporarily unavailable)$`)
+	reForbidden  = regexp.MustCompile(`: (?:Operation not permitted|No such (?:file or directory|device)|.* signal 31\b.*)$`) // 31: a filter for system calls
 )
 
 // killed are the ends of a builder that come from outside: SIGKILL or SIGTERM, or
@@ -211,6 +215,10 @@ type NetworkCheckResult struct {
 	NoPassword, NoPasswordFor string
 	// NoNamespaces: nix may not build what evaluation needs, here or on another machine.
 	NoNamespaces bool
+	// NotStarted is why nix could not start a build, or something else evaluation needs.
+	NotStarted string
+	// Forbidden: that will not be different the next time.
+	Forbidden bool
 	// Killed is the derivation evaluation needed and whose build was killed.
 	Killed   string
 	Reason   string
@@ -235,6 +243,13 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		if anyLine(planText, reNoNamespaces) {
 			return NetworkCheckResult{
 				CannotJudge: true, NoNamespaces: true, Reason: "nix has to build a package to evaluate this flake, but is not allowed the namespaces it needs",
+				Incomplete: anyLine(planText, reCacheInfoDown), Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5),
+			}
+		}
+		if lines := matchingLines(planText, reNotStarted); len(lines) > 0 {
+			why := reNotStarted.FindStringSubmatch(lines[0])[1]
+			return NetworkCheckResult{
+				CannotJudge: true, NotStarted: why, Forbidden: reForbidden.MatchString(why), Reason: "nix could not start a process it needs to evaluate this flake: " + why,
 				Incomplete: anyLine(planText, reCacheInfoDown), Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5),
 			}
 		}

@@ -241,6 +241,34 @@ func TestRun_NoNamespacesIsCannotJudge(t *testing.T) {
 	}
 }
 
+// Something else a sandbox needs is forbidden, or there are too many processes. Only the
+// first is so for good.
+func TestRun_NotStartedIsCannotJudge(t *testing.T) {
+	const forbidden, busy = "error: cannot set host name: Operation not permitted\n", "error: unable to fork: Resource temporarily unavailable\n"
+	const allow = "allow all that nix's sandbox needs where nix builds. In a systemd service, ProtectHostname=, PrivateDevices=, RestrictNamespaces= and SystemCallFilter= may forbid some of it."
+	const retry = "re-run it. If that does not help, there may be too many processes, not enough memory, or a limit on namespaces, such as sysctl user.max_net_namespaces. In a systemd service, RestrictNamespaces= and SystemCallFilter= may be the reason."
+	up, down := allUpServer(t, 200).URL, downServer(t).URL
+	for name, c := range map[string]struct {
+		said                string
+		cold, writeBaseline bool
+		caches              []string
+		advice              string
+		permanent, cannot   bool
+	}{
+		"forbidden":                {forbidden, true, false, []string{up}, "run this without --cold, or " + allow, true, true},
+		"forbidden for a baseline": {forbidden, true, true, []string{up}, allow, true, true},
+		"forbidden to the daemon":  {forbidden, false, false, []string{up}, allow, true, true},
+		"busy":                     {busy, true, false, []string{up}, "run this without --cold, or " + retry, false, true},
+		"busy, not cold":           {busy, false, false, []string{up}, retry, false, true},
+		"a cache is down":          {forbidden, true, false, []string{up, down}, "run this without --cold, or re-run once every cache answers. To see for yourself: curl -I " + down + "/nix-cache-info", false, false},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: c.said, NixRC: 1, Cold: c.cold, WriteBaseline: c.writeBaseline, Policy: testPolicy(t, c.caches, 2000, 25)})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent != c.permanent || res.CannotBuild != c.cannot || res.Eval != nil || res.Summary != "" || !strings.HasPrefix(strings.Join(res.Stderr, "\n"), c.said) || last != "   nothing was judged; "+c.advice {
+			t.Errorf("%s: got %+v", name, res)
+		}
+	}
+}
+
 func TestRun_GenericEvalFailureIsViolation(t *testing.T) {
 	plan := "error: attribute 'doesNotExist' missing\n"
 	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 1, Policy: testPolicy(t, nil, 2000, 25)})

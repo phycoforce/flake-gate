@@ -40,11 +40,13 @@ type Judgement struct {
 	Verdict nixplan.Verdict
 	Reason  string // why it is held, or why it cannot be judged
 	// ByAccident: it may pass the next time, so it gets a second chance. One of
-	// the repo's own checks failed, a download for example, or a build was killed.
+	// the repo's own checks failed, a download for example, or a build was killed or
+	// could not start.
 	ByAccident bool
 	// The rest is only set on CannotJudge.
 	Permanent bool     // no re-run will clear it
-	Killed    bool     // nix or a build was killed, or may not run here, which is no outage
+	Killed    bool     // nix or a build was killed, or cannot run here, which is no outage
+	Next      string   // what to do about it, if that is known
 	Down      []string // unreachable substituters
 	Log       []string // the gate's own explanation
 }
@@ -461,6 +463,7 @@ func (r *run) hold(name, reason string) error {
 // undecided is what to end with if err, which may be nil, says nothing about the
 // inputs. Both results are nil if it does.
 func (r *run) undecided(err error, when string) (*Judgement, error) {
+	var off nixexec.FeatureOff
 	switch {
 	case r.ctx.Err() != nil: // first, because it stops nix as well
 		return nil, r.ctx.Err()
@@ -468,6 +471,8 @@ func (r *run) undecided(err error, when string) (*Judgement, error) {
 		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "GitHub API rate-limited " + when}, nil
 	case errors.Is(err, nixexec.ErrStopped) && !nixexec.Crashed(err):
 		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "nix was stopped " + when, Killed: true}, nil
+	case errors.As(err, &off):
+		return &Judgement{Verdict: nixplan.CannotJudge, Reason: off.Error(), Permanent: true, Next: off.Next()}, nil
 	}
 	return nil, nil
 }

@@ -62,6 +62,26 @@ var stopTime, signalTime = 5 * time.Second, time.Second
 // ErrStopped is a nix that something stopped, so its exit code means nothing.
 var ErrStopped = errors.New("nix was stopped")
 
+// FeatureOff is the experimental feature nix needs for all of this, but may not use.
+type FeatureOff string
+
+func (f FeatureOff) Error() string {
+	return "nix's experimental feature '" + string(f) + "' is switched off"
+}
+
+// Next is what to do about it. The line to add comes last, so that it can be pasted.
+func (f FeatureOff) Next() string {
+	file := "your nix.conf, usually ~/.config/nix/nix.conf"
+	if strings.Contains(os.Getenv("NIX_CONFIG"), "experimental-features") {
+		file = "$NIX_CONFIG, which wins over nix.conf" // and later lines win over earlier ones
+	}
+	add := "add this line at the end of " + file + ": extra-experimental-features = nix-command flakes"
+	if f == "flakes" { // nix reads the flake's own settings before it asks for this one
+		return "if the flake's nixConfig sets experimental-features, rename that to extra-experimental-features. Otherwise " + add
+	}
+	return add
+}
+
 // ErrUnreadable is an answer in a form this program does not know.
 var ErrUnreadable = errors.New("its answer is not in a known form")
 
@@ -70,6 +90,8 @@ var (
 	reError = regexp.MustCompile(`(?m)^\s*(?:shutting down\x1b\[K)?error: (.*)$`)
 	// How nix says that it was stopped, with the exit code of a broken flake.
 	reStopped = regexp.MustCompile(`^(interrupted by (the )?user|interrupted daemon connection|\w+ of '[^']*' was interrupted)$`)
+	// Any other feature is one that only this flake wants.
+	reFeatureOff = regexp.MustCompile(`^experimental \w+ feature '(nix-command|flakes)' is disabled\b`)
 )
 
 // command is a nix that is asked to stop when the context ends, so that it
@@ -120,15 +142,21 @@ func readable(ctx context.Context, dir string, args ...string) *exec.Cmd {
 // outcome is what the error of a finished nix means. said is its stderr.
 func outcome(ctx context.Context, err error, said string) error {
 	exitErr, ran := err.(*exec.ExitError)
-	switch errs := reError.FindAllStringSubmatch(said, -1); {
+	last := ""
+	if errs := reError.FindAllStringSubmatch(said, -1); len(errs) > 0 {
+		last = errs[len(errs)-1][1]
+	}
+	switch off := reFeatureOff.FindStringSubmatch(last); {
 	case errors.Is(err, exec.ErrWaitDelay): // only something it started still has its stderr
 		return nil
 	case !ran:
 		return err
 	case !exitErr.Exited():
 		err = fmt.Errorf("%w (%w)", ErrStopped, err)
-	case len(errs) > 0 && reStopped.MatchString(errs[len(errs)-1][1]):
+	case reStopped.MatchString(last):
 		err = ErrStopped
+	case off != nil:
+		return FeatureOff(off[1])
 	default:
 		return err
 	}
@@ -336,7 +364,7 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 // NetrcFile is where nix looks for passwords, "" if it does not say.
 func NetrcFile(ctx context.Context, dir string, args []string) string {
 	for range 3 { // the answer is kept, so it must not be missing because nix was stopped
-		out, err := output(ctx, readable(ctx, dir, append([]string{"config", "show", "netrc-file"}, settingsIn(args)...)...))
+		out, err := output(ctx, readable(ctx, dir, withCommand(append([]string{"config", "show", "netrc-file"}, settingsIn(args)...)...)...))
 		if err == nil {
 			return strings.TrimSpace(string(out))
 		}
@@ -425,9 +453,14 @@ func words(v any) ([]string, bool) {
 	return nil, false
 }
 
+// withCommand switches the command on. Maybe only this user has, or only for nix
+// build.
+func withCommand(args ...string) []string {
+	return append(args, "--extra-experimental-features", "nix-command")
+}
+
 func nixJSON(ctx context.Context, dir string, env []string, v any, args ...string) error {
-	// Maybe only this user has switched the command on, or only for nix build.
-	cmd := readable(ctx, dir, append(args, "--extra-experimental-features", "nix-command")...)
+	cmd := readable(ctx, dir, withCommand(args...)...)
 	cmd.Env = append(cmd.Env, env...)
 	out, err := output(ctx, cmd)
 	if err != nil {
@@ -506,7 +539,7 @@ func DerivationShow(ctx context.Context, dir, store string, drvPaths []string, b
 			args = append(args, "--store", store)
 		}
 		args = append(args, drvPaths[i:end]...)
-		out, err := output(ctx, readable(ctx, dir, args...))
+		out, err := output(ctx, readable(ctx, dir, withCommand(args...)...))
 		if err != nil {
 			return nil, err
 		}

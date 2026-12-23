@@ -344,3 +344,65 @@ func TestCheckDegradedNetwork_NoNamespaces(t *testing.T) {
 		}
 	}
 }
+
+// What each version says if the machine allows the namespaces nix tests for, but not
+// all that a sandbox needs, and if it runs out of processes.
+func TestCheckDegradedNetwork_NotStarted(t *testing.T) {
+	const before = "error:\n       … while evaluating derivation 'x'\n\n       "
+	for said, forbidden := range map[string]bool{
+		before + "error: unable to fork: Operation not permitted\n":                                         true,
+		before + "error: clone() failed: Operation not permitted\n":                                         true,
+		before + "error: setns(userNS): Operation not permitted\n":                                          true,
+		before + "error: cannot set domain name: Operation not permitted\n":                                 true,
+		before + "error: opening pseudoterminal master: No such file or directory\n":                        true,
+		before + "error: opening pseudoterminal master: No such device\n":                                   true,
+		"error:\n       ● error: cannot set host name: Operation not permitted\n":                           true,
+		before + "error: unsharing mount namespace: Operation not permitted\n":                              true,
+		before + "error: helper check-namespace-support failed: child died with signal 31\n":                true,
+		before + "error: failed to run vfork child: failed due to signal 31 (Bad system call)\n":            true,
+		before + "error: failed to run vfork child: failed due to signal 9 (Killed)\n":                      false,
+		before + "error: unsharing cgroup namespace: Operation not permitted\n":                             true,
+		before + "error: cannot pivot old root directory onto '/a: b/real-root': Operation not permitted\n": true,
+		before + "error: unable to load seccomp BPF program: Operation not permitted\n":                     true,
+		// Lix 2.95 goes on after it.
+		before + "error: cannot set host name: Operation not permitted\nbuilding '/nix/store/x.drv'...\n" + before + "error: builder for '/nix/store/x.drv' failed with exit code 1\n": true,
+		"error: build of '/nix/store/x.drv' on 'ssh-ng://h' failed: error: cannot set host name: Operation not permitted\nerror: Cannot build 'x'.\n":                                  true,
+		// The next time may be different, or nobody knows.
+		before + "error: unable to fork: Resource temporarily unavailable\n":                   false,
+		before + "error: unable to fork: Cannot allocate memory\n":                             false,
+		before + "error: unable to fork: No space left on device\n":                            false,
+		before + "error: fork failed: Resource temporarily unavailable\n":                      false,
+		before + "error: vfork child unexpectedly did not produce a value\n":                   false,
+		before + "error: unexpected EOF reading a line\n":                                      false,
+		before + "error: reading a line: Input/output error\n":                                 false,
+		before + "error: setgid failed: Operation not permitted\n":                             true,
+		before + "error: unable to start build process\n":                                      false,
+		before + "error: unable to start build process: killed by signal 9 (Killed)\n":         false,
+		"GC Warning: Marker thread creation failed\nerror: Resource temporarily unavailable\n": false,
+	} {
+		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || r.NotStarted == "" || r.Forbidden != forbidden || !strings.HasSuffix(r.Reason, ": "+r.NotStarted) {
+			t.Errorf("%s got %+v", said, r)
+		}
+	}
+	// Of two reasons, the one that will not pass by itself counts.
+	const killed = "error: builder for '/nix/store/0000000000000000000000000000000k-x.drv' failed due to signal 9 (Killed)\n"
+	if r := CheckDegradedNetwork(killed+"error: cannot set host name: Operation not permitted\n", 1); r.Killed != "" || !r.Forbidden {
+		t.Errorf("another build was killed: got %+v", r)
+	}
+	const missed = "warning: unable to download 'https://dead.example/nix-cache-info': HTTP error 503"
+	if r := CheckDegradedNetwork(missed+"\nerror: cannot set host name: Operation not permitted\n", 1); r.NotStarted == "" || !r.Incomplete || !slices.Equal(r.Evidence, []string{missed}) {
+		t.Errorf("a cache was down, which may have the package: got %+v", r)
+	}
+	for name, said := range map[string]string{
+		"in the log of a builder": before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       Last 2 log lines:\n       > error: unable to fork: Operation not permitted\n       > error: cannot set host name: Operation not permitted\n",
+		"in the flake":            "error:\n       at flake.nix:4:1:\n            4|   echo 'error: unable to fork: Operation not permitted'\n             |   ^\n\n       error: broken\n",
+		"in a trace":              "trace: error: unable to fork: Operation not permitted\nerror: broken\n",
+		"ignored":                 "error (ignored): Resource temporarily unavailable\nerror: broken\n",
+		"about another thing":     "error: package 'x' says: unable to fork: Operation not permitted\n",
+		"about a file":            "error: opening file '/x': Operation not permitted\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.CannotJudge {
+			t.Errorf("%s: got %+v, though the flake is to blame", name, r)
+		}
+	}
+}

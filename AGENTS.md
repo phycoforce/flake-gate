@@ -90,6 +90,11 @@ Most wrong passes so far came from one of these.
 - To build in the store of `--cold`, Nix needs user namespaces. Without them it
   refuses, or drops the sandbox and builds into the real `/nix/store`, which
   fails like a broken package. So `sandbox-fallback` is switched off there.
+- Before it builds, Nix only tests for user, mount and PID namespaces. If anything
+  else is forbidden that a sandbox needs, it fails halfway, with another message.
+- `experimental-features` in a flake's `nixConfig` replaces the user's, and can
+  switch `flakes` off in Nix, not in Lix. On the command line, a feature only
+  counts for that one call.
 - Wording and formats differ between versions, and between Nix and Lix.
   `FORCE_COLOR` and a setting in `nix.conf` can change them too.
 
