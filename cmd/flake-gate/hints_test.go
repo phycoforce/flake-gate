@@ -21,6 +21,13 @@ func TestCheckCommand(t *testing.T) {
 	if err := os.Symlink(filepath.Join(onPath, "sub"), link); err != nil {
 		t.Fatal(err)
 	}
+	odd := func(name string) string {
+		dir := filepath.Join(onPath, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
 	defer func(v string) { version = v }(version)
 	defer func(args []string) { os.Args = args }(os.Args)
 	const builtIn, elsewhere = "/nix/store/x-policy.json", "/nix/store/y-flake-gate/bin/.flake-gate-wrapped"
@@ -30,6 +37,12 @@ func TestCheckCommand(t *testing.T) {
 		{"", "1.2.3", builtIn, elsewhere, "", ".", "nix run .#flake-gate -- check"},
 		{"", "1.2.3", builtIn, elsewhere, "", link + "/..", "nix run " + onPath + "#flake-gate -- check --repo " + link + "/.."},
 		{"", "1.2.3", builtIn, elsewhere, "", onPath, "nix run " + onPath + "#flake-gate -- check --repo " + onPath},
+		{"", "1.2.3", builtIn, elsewhere, "", odd("q?m"), "cd '" + onPath + "/q?m' && nix run .#flake-gate -- check"},
+		{"", "1.2.3", builtIn, elsewhere, "", odd("h#h"), "cd " + onPath + "/h#h && nix run .#flake-gate -- check"},
+		{"", "1.2.3", builtIn, elsewhere, "", odd("a^b"), "cd '" + onPath + "/a^b' && nix run .#flake-gate -- check"},
+		{"", "1.2.3", builtIn, elsewhere, "", odd("my flake"), "cd '" + onPath + "/my flake' && nix run .#flake-gate -- check"},
+		{"", "1.2.3", builtIn, elsewhere, "", odd("a%b"), "cd " + onPath + "/a%b && nix run .#flake-gate -- check"},
+		{onPath, "1.2.3", builtIn, onPath + "/.flake-gate-wrapped_", "", odd("q?m"), "flake-gate check --repo '" + onPath + "/q?m'"},
 		{"", "1.2.3", builtIn, elsewhere, "p.json", ".", "nix run github:phycoforce/flake-gate/v1.2.3 -- check --policy p.json"},
 		{onPath, "1.2.3", builtIn, elsewhere, "", ".", "nix run .#flake-gate -- check"},
 		{onPath, "1.2.3", builtIn, onPath + "/.flake-gate-wrapped_", "", ".", "flake-gate check"},

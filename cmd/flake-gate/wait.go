@@ -22,7 +22,8 @@ func newPatience(total time.Duration) *patience {
 }
 
 // judge runs the gate, and again after an outage as long as patience lasts.
-// What no wait can fix is returned at once.
+// What no wait can fix is returned at once, and so is a killed build: a package
+// that needs too much memory would use up all of it.
 func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	if opts.Built == nil {
 		opts.Built = evalBuilds{}
@@ -36,7 +37,7 @@ func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Re
 		if !first { // a slow cache makes looking again slow, and that is waiting too
 			p.left = max(0, p.left-time.Since(start))
 		}
-		if res.Verdict != gate.CannotJudge || res.Permanent || p.left < p.pause || ctx.Err() != nil {
+		if res.Verdict != gate.CannotJudge || res.Permanent || res.Killed != "" || p.left < p.pause || ctx.Err() != nil {
 			return code, res
 		}
 		fmt.Fprintf(os.Stderr, "?? flake-gate: %s - waiting up to %s for that to pass\n", res.Reason, p.left)

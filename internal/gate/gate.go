@@ -70,6 +70,7 @@ type Result struct {
 	Eval        *nixplan.EvalCause // set only when evaluation itself failed
 	Permanent   bool               // a cannot-judge that no re-run will clear
 	Refused     string             // set if the reason is packages signed with a key nix does not trust
+	Killed      string             // set if the reason is a package that was killed while evaluation built it
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
 	Violations  []ViolationRow
@@ -101,7 +102,8 @@ type Input struct {
 	// plan passed the cheap guards (the max-builds cap must fail fast offline).
 	LoadDerivations func(drvs []string) ([][]byte, error)
 	// NixConfig returns what decides which caches and keys nix goes by. ok is
-	// false, and the checks that need it are skipped, when nix does not say.
+	// false when nix does not say. The checks that need it are skipped then, so
+	// the caller must not go by the verdict.
 	NixConfig func() (nixconf.Sources, bool)
 	// Elsewhere: the system is for another machine, so the caches nix uses on
 	// this one say little about it.
@@ -141,6 +143,11 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 				return cannotEverJudge(net.Reason, fix, health)
 			}
 			return cannotJudge(net.Reason, nil, health)
+		}
+		if net.Killed != "" {
+			res := appendCannotJudge(Result{Stderr: splitLines(in.PlanText)}, net.Reason, nil, health, MaybeNoMemory)
+			res.Killed = pathNames([]string{net.Killed})
+			return res
 		}
 		if net.CannotJudge {
 			return cannotJudge(net.Reason, net.Evidence, health)
@@ -593,6 +600,9 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 
 // UnreadableNix is the advice when no re-run can help.
 const UnreadableNix = "this gate cannot read this nix's output - update flake-gate, or run it with an older nix."
+
+// MaybeNoMemory is the advice when something was killed.
+const MaybeNoMemory = "re-run it. If that does not help, this machine may be short of memory."
 
 // outage is what the caches that gave no answer mean for the verdict.
 type outage struct {

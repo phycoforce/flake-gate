@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/nixplan"
 )
 
@@ -38,9 +39,9 @@ type Workspace interface {
 type Judgement struct {
 	Verdict nixplan.Verdict
 	Reason  string // why it is held, or why it cannot be judged
-	// FromCheck: one of the repo's own checks failed, not the gate. Those can
-	// fail by accident, a download for example, so they get a second chance.
-	FromCheck bool
+	// ByAccident: it may pass the next time, so it gets a second chance. One of
+	// the repo's own checks failed, a download for example, or a build was killed.
+	ByAccident bool
 	// The rest is only set on CannotJudge.
 	Permanent bool     // no re-run will clear it
 	Down      []string // unreachable substituters
@@ -146,9 +147,10 @@ func (r *run) update(targets []string) (*Judgement, error) {
 		return nil, err
 	}
 	r.logf(">> flake-update: batch attempt (%d inputs)", len(targets))
-	if err := r.bump(targets); errors.Is(err, ErrRateLimited) {
-		return rateLimited("while resolving inputs"), nil
-	} else if err != nil {
+	if err := r.bump(targets); err != nil {
+		if stop, err := r.undecided(err, "while resolving inputs"); stop != nil || err != nil {
+			return stop, err
+		}
 		if stop, err := r.holdUnfetchable(targets, err); stop != nil || err != nil {
 			return stop, err
 		}
@@ -177,7 +179,7 @@ func (r *run) update(targets []string) (*Judgement, error) {
 	case nixplan.Pass:
 		return nil, r.keep(r.moved)
 	}
-	if !j.FromCheck {
+	if !j.ByAccident {
 		r.failed[r.comboKey(r.moved)] = j.Reason
 	}
 
@@ -212,13 +214,13 @@ func (r *run) update(targets []string) (*Judgement, error) {
 // inputs that cannot be on their own, and bumps the others. If none can, that
 // is an outage and not the inputs' fault.
 func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error) {
-	if r.ctx.Err() != nil {
-		return nil, r.ctx.Err()
-	}
 	if err := r.ws.Restore(); err != nil {
 		return nil, err
 	}
 	if err := r.ws.Readable(r.ctx); err != nil {
+		if stop, err := r.undecided(err, "while reading this flake"); stop != nil || err != nil {
+			return stop, err
+		}
 		return nil, fmt.Errorf("nix cannot read this flake: %w", err)
 	}
 	r.logf(">> flake-update: could not fetch every input (see above) - trying them one at a time")
@@ -227,15 +229,14 @@ func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error)
 		if err := r.ws.Restore(); err != nil {
 			return nil, err
 		}
-		switch err := r.bump([]string{name}); {
-		case errors.Is(err, ErrRateLimited):
-			return rateLimited("while resolving inputs"), nil
-		case r.ctx.Err() != nil:
-			return nil, r.ctx.Err()
-		case err != nil:
+		err := r.bump([]string{name})
+		if stop, err := r.undecided(err, "while resolving "+name); stop != nil || err != nil {
+			return stop, err
+		}
+		if err != nil {
 			r.logf(">> flake-update: HOLD %s: %s", name, notFetched)
 			r.results[name] = Input{Name: name, Status: Held, Reason: notFetched}
-		default:
+		} else {
 			rest = append(rest, name)
 		}
 	}
@@ -260,11 +261,11 @@ func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error)
 	if j.Verdict == nixplan.CannotJudge {
 		return &j, nil
 	}
-	if err := r.bump(rest); r.ctx.Err() != nil {
-		return nil, r.ctx.Err()
-	} else if errors.Is(err, ErrRateLimited) {
-		return rateLimited("while resolving inputs"), nil
-	} else if err != nil {
+	err = r.bump(rest)
+	if stop, err := r.undecided(err, "while resolving inputs"); stop != nil || err != nil {
+		return stop, err
+	}
+	if err != nil {
 		return nil, fmt.Errorf("could not fetch %s together, though each can be on its own: %w", join(rest), err)
 	}
 	return nil, nil
@@ -302,11 +303,11 @@ func (r *run) tryOne(name string) (*Judgement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.bump([]string{name}); errors.Is(err, ErrRateLimited) {
-		return rateLimited("while re-resolving " + name), nil
-	} else if r.ctx.Err() != nil {
-		return nil, r.ctx.Err()
-	} else if err != nil {
+	err = r.bump([]string{name})
+	if stop, err := r.undecided(err, "while re-resolving "+name); stop != nil || err != nil {
+		return stop, err
+	}
+	if err != nil {
 		return nil, r.hold(name, notFetched)
 	}
 	pins, err := r.ws.Pins()
@@ -453,6 +454,16 @@ func (r *run) hold(name, reason string) error {
 	return r.ws.Restore()
 }
 
-func rateLimited(when string) *Judgement {
-	return &Judgement{Verdict: nixplan.CannotJudge, Reason: "GitHub API rate-limited " + when}
+// undecided is what to end with if err, which may be nil, says nothing about the
+// inputs. Both results are nil if it does.
+func (r *run) undecided(err error, when string) (*Judgement, error) {
+	switch {
+	case r.ctx.Err() != nil: // first, because it stops nix as well
+		return nil, r.ctx.Err()
+	case errors.Is(err, ErrRateLimited):
+		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "GitHub API rate-limited " + when}, nil
+	case errors.Is(err, nixexec.ErrStopped):
+		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "nix was stopped " + when + ", maybe because this machine is short of memory"}, nil
+	}
+	return nil, nil
 }

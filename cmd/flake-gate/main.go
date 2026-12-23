@@ -183,8 +183,8 @@ var retryPause = time.Second
 // onlyNixCanAsk lists the caches nix is configured with that no policy can name
 // usefully. Without them, what they have would be recorded in the baseline.
 func onlyNixCanAsk(ctx context.Context, opts executeOptions) ([]string, error) {
-	sources, ok, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
-	if !ok {
+	sources, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+	if err != nil {
 		return nil, err
 	}
 	if !opts.Policy.AcceptFlakeConfig {
@@ -209,7 +209,9 @@ func notRun(reason string, err error) (int, gate.Result) {
 	next := "re-run it."
 	switch {
 	case errors.Is(err, nixexec.ErrStopped):
-		next = "re-run it. If that does not help, this machine may be short of memory."
+		next = gate.MaybeNoMemory
+	case errors.Is(err, nixexec.ErrUnreadable):
+		next, res.Permanent = gate.UnreadableNix, true
 	case errors.Is(err, exec.ErrNotFound):
 		next = "nix has to be on your PATH."
 	}
@@ -344,7 +346,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			return nixexec.DerivationShow(ctx, opts.Repo, store, drvs, 300)
 		},
 		NixConfig: func() (nixconf.Sources, bool) {
-			s, ok, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+			s, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
 			configErr = err
 			if s.NoTrust != "" {
 				if store == "" && !slices.Contains(opts.ExtraArgs, "--store") && !opts.CI && !inCI() {
@@ -356,7 +358,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			if strings.Contains(store, "require-sigs=") {
 				s.NoSigCheck = "FLAKE_GATE_STORE sets require-sigs"
 			}
-			return s, ok
+			return s, err == nil
 		},
 		Elsewhere: opts.CI || inCI(), BuiltEarlier: builtEarlier,
 		Baseline: baseline.Load(baselineText), Policy: pol,

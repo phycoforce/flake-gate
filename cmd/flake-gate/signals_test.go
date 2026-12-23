@@ -138,18 +138,28 @@ func TestCheck_AStoppedNixIsNoBrokenFlake(t *testing.T) {
 	}
 }
 
-// Nix is stopped before it says which caches and keys it goes by. Without that,
-// a signature it does not trust would go unnoticed.
-func TestCheck_AStoppedNixConfigIsNoVerdict(t *testing.T) {
-	for _, args := range [][]string{{"check"}, {"check", "--write-baseline"}} {
-		t.Run("", func(t *testing.T) {
-			t.Parallel()
-			p := newProgram(t, `[ "$1 $2 $3" != "config show --json" ] || kill -KILL $$`+planOne, missing(t, ""), args...)
-			p.Run()
-			if p.ProcessState.ExitCode() != 2 || !strings.Contains(p.said.String(), "cannot tell which caches nix uses: nix was stopped") || slurp(filepath.Join(p.dir, "flake-gate-baseline.txt")) != "" {
-				t.Errorf("%v: ended with %v, said\n%s", args, p.ProcessState, &p.said)
-			}
-		})
+// Nix does not say which caches and keys it goes by. Without that, a signature
+// it does not trust would go unnoticed.
+func TestCheck_WithoutTheConfigOfNixThereIsNoVerdict(t *testing.T) {
+	for how, says := range map[string]string{
+		"kill -KILL $$":                    "nix was stopped (signal: killed)\n   nothing was judged; re-run it. If that does not help, this machine may be short of memory.\n",
+		"echo 'error: broken' >&2; exit 1": "exit status 1, broken\n   nothing was judged; re-run it.\n",
+		"echo '{}'; exit":                  "its answer is not in a known form\n   nothing was judged; this gate cannot read this nix's output - update flake-gate, or run it with an older nix.\n",
+	} {
+		for _, args := range [][]string{{"check", "--json", "r"}, {"check", "--json", "r", "--write-baseline"}, {"check", "--json", "r", "--cold"}} {
+			t.Run("", func(t *testing.T) {
+				t.Parallel()
+				p := newProgram(t, `[ "$1 $2 $3" != "config show --json" ] || { `+how+`; }`+planOne, missing(t, ""), args...)
+				p.Env = append(p.Env, "CI=1") // where the gate goes by the policy alone in other respects
+				p.Run()
+				if p.ProcessState.ExitCode() != 2 || !strings.Contains(p.said.String(), "?? flake-gate: cannot tell which caches nix uses: "+says) || slurp(filepath.Join(p.dir, "flake-gate-baseline.txt")) != "" {
+					t.Errorf("%s, %v: ended with %v, said\n%s", how, args, p.ProcessState, &p.said)
+				}
+				if permanent := strings.Contains(slurp(filepath.Join(p.dir, "r")), `"permanent": true`); permanent != (how == "echo '{}'; exit") {
+					t.Errorf("%s, %v: permanent: %v", how, args, permanent)
+				}
+			})
+		}
 	}
 }
 
@@ -177,7 +187,7 @@ func TestCheck_GivesUpWhenItCannotCleanUp(t *testing.T) {
 	}
 }
 
-const planOne = `
+const planOne = saysConfig + `
 case $1 in
 build) printf 'this derivation will be built:\n  /nix/store/00000000000000000000000000000000-some-pkg-1.0.drv\n' >&2 ;;
 derivation) echo '{"version":4,"derivations":{"00000000000000000000000000000000-some-pkg-1.0.drv":{"system":"x86_64-linux","outputs":{"out":{"path":"00000000000000000000000000000000-some-pkg-1.0"}}}}}' ;;
@@ -412,7 +422,7 @@ func TestCheck_NobodyToAskAboutTrust(t *testing.T) {
 		{1, []string{"check", "--cold"}},
 		{1, []string{"check", "--", "--store", "/s"}},
 	} {
-		p := newProgram(t, `[ "$1" != config ] || { echo "{}"; exit 0; }`+planOne, missing(t, ""), c.args...)
+		p := newProgram(t, `[ "$1" != store ] || exit 1`+planOne, missing(t, ""), c.args...)
 		p.Args = slices.Insert(append([]string{p.Args[0]}, c.args...), 2, "--policy", "policy.json")
 		p.Run()
 		if p.ProcessState.ExitCode() != c.code || !strings.Contains(p.said.String(), "cannot tell whether the nix daemon trusts this user") {

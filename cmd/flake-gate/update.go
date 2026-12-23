@@ -416,10 +416,10 @@ func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, 
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		if err := cmd.Run(); err != nil {
 			if j.Verdict == gate.Violation { // what an earlier check wrote is the better reason
-				j.FromCheck = true
+				j.ByAccident = true
 				return j, nil
 			}
-			return update.Judgement{Verdict: gate.Violation, Reason: check.Name + " failed", FromCheck: true}, nil
+			return update.Judgement{Verdict: gate.Violation, Reason: check.Name + " failed", ByAccident: true}, nil
 		}
 		// A check may regenerate files, or make nix lock an input again. That is
 		// what gets saved, so that is what has to pass. The next check may build
@@ -447,6 +447,10 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 	if res.Refused != "" && label != update.CurrentLock {
 		// The other inputs may not need that cache.
 		return update.Judgement{Verdict: gate.Violation, Reason: "signed with a key nix does not trust: " + res.Refused + " - see the run log"}
+	}
+	if res.Killed != "" && label != update.CurrentLock {
+		// The other inputs may not need that package.
+		return update.Judgement{Verdict: gate.Violation, Reason: "the build of " + res.Killed + " was killed, and nix needs it to evaluate - this machine may be short of memory; tried again next time", ByAccident: true}
 	}
 	switch res.Verdict {
 	case gate.CannotJudge:

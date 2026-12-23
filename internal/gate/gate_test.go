@@ -203,6 +203,14 @@ func TestRun_DaemonCrashIsCannotJudge(t *testing.T) {
 	}
 }
 
+func TestRun_AKilledBuildIsCannotJudge(t *testing.T) {
+	in := Input{PlanText: "error: builder for '/nix/store/n74d4i153bzfbsix6n771vgb1y8k82gn-test-slow-1.0.drv' failed due to signal 9 (Killed)\n", NixRC: 1, Policy: testPolicy(t, nil, 2000, 25)}
+	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), in)
+	if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent || res.Killed != "test-slow" || res.Eval != nil || res.Stderr[0]+"\n" != in.PlanText || last != "   nothing was judged; "+MaybeNoMemory {
+		t.Errorf("got %+v", res)
+	}
+}
+
 func TestRun_GenericEvalFailureIsViolation(t *testing.T) {
 	plan := "error: attribute 'doesNotExist' missing\n"
 	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 1, Policy: testPolicy(t, nil, 2000, 25)})

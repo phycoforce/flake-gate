@@ -3,11 +3,13 @@ package nixexec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -190,6 +192,37 @@ func TestFlakeUpdate_AsksNixToStop(t *testing.T) {
 	if _, err := os.Stat(dir + "/asked"); err != nil {
 		t.Error("nix was killed")
 	}
+}
+
+// Nix stops its git, but not the ssh of that, which waits for its server.
+func TestFlakeUpdate_StopsWhatNixStarted(t *testing.T) {
+	dir := t.TempDir()
+	stub := "#!/bin/sh\ncd '" + dir + "'\ntrap 'kill -KILL $git; wait $git; exit 1' TERM\nsh -c 'sleep 60 & echo $! >pid; mv pid ssh; wait' >/dev/null 2>&1 &\ngit=$!\nwait\n"
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithCancel(context.Background())
+	var ssh int
+	go func() {
+		for ssh == 0 {
+			time.Sleep(time.Millisecond)
+			data, _ := os.ReadFile(dir + "/ssh")
+			ssh, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		cancel()
+	}()
+	if _, err := FlakeUpdate(ctx, dir, ".#x", nil, false, io.Discard); err == nil {
+		t.Error("nix was stopped")
+	}
+	for range 2000 {
+		if stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", ssh)); err != nil || strings.Contains(string(stat), ") Z ") {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = syscall.Kill(ssh, syscall.SIGKILL)
+	t.Error("what nix started goes on")
 }
 
 // nix applies saved trust even under accept-flake-config=false, which would

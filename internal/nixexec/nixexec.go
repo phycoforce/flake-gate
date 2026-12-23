@@ -61,6 +61,9 @@ var stopTime, signalTime = 5 * time.Second, time.Second
 // ErrStopped is a nix that something stopped, so its exit code means nothing.
 var ErrStopped = errors.New("nix was stopped")
 
+// ErrUnreadable is an answer in a form this program does not know.
+var ErrUnreadable = errors.New("its answer is not in a known form")
+
 var (
 	// At the start of a line, unlike in a trace or in the log of a builder.
 	reError = regexp.MustCompile(`(?m)^\s*(?:shutting down\x1b\[K)?error: (.*)$`)
@@ -74,11 +77,35 @@ var (
 func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "nix", args...)
 	cmd.Dir = dir
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.Cancel = func() error {
+		started := startedBy(cmd.Process.Pid) // before nix ends, or nobody knows any more
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			return err
+		}
+		for _, pid := range started {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+		}
+		return nil
+	}
 	cmd.WaitDelay = stopTime
 	// Nix stops even at a signal that is ignored, as with nohup, so it must not get one.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: signal.Ignored(syscall.SIGHUP) || signal.Ignored(syscall.SIGINT)}
 	return cmd
+}
+
+// startedBy lists what a process has started, and what that has. Nix stops its
+// git, but not the ssh of that, which would wait for as long as the server does.
+func startedBy(pid int) (all []int) {
+	threads, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", pid))
+	for _, thread := range threads {
+		children, _ := os.ReadFile(thread)
+		for _, child := range strings.Fields(string(children)) {
+			if pid, err := strconv.Atoi(child); err == nil {
+				all = append(append(all, pid), startedBy(pid)...)
+			}
+		}
+	}
+	return all
 }
 
 // readable is a command whose output is parsed. Some versions use colour even
@@ -196,34 +223,34 @@ func saying(err error) error {
 }
 
 // ConfigSources asks nix, and the flake in dir or above it, for everything
-// that decides which caches and keys nix goes by. ok is false when nix does
-// not say, and err is set when it might if asked again. elsewhere: the toplevel
-// is another flake than that one. args are what nix build gets besides.
-func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string) (s nixconf.Sources, ok bool, err error) {
-	stopped := func(err error) error {
-		if errors.Is(err, ErrStopped) {
-			return fmt.Errorf("cannot tell which caches nix uses: %w", err)
-		}
-		return nil
-	}
-	var raw map[string]struct {
-		Value any `json:"value"`
-	}
+// that decides which caches and keys nix goes by. Without it, nobody would
+// notice a cache nix does not use, or a key it does not trust. elsewhere: the
+// toplevel is another flake than that one. args are what nix build gets besides.
+func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string) (s nixconf.Sources, err error) {
+	unknown := func(err error) error { return fmt.Errorf("cannot tell which caches nix uses: %w", saying(err)) }
 	show := append([]string{"config", "show", "--json"}, settingsIn(args)...)
-	if err := nixJSON(ctx, dir, nil, &raw, show...); err != nil {
-		return s, false, stopped(err)
-	}
-	lists := func() nixconf.Settings {
-		l := nixconf.Settings{}
+	settings := func(env ...string) (lists nixconf.Settings, requireSigs bool, err error) {
+		var raw map[string]struct {
+			Value any `json:"value"`
+		}
+		if err := nixJSON(ctx, dir, env, &raw, show...); err != nil {
+			return nil, false, unknown(err)
+		}
+		lists = nixconf.Settings{}
 		for name, v := range raw {
 			if w, ok := words(v.Value); ok {
-				l[name] = w
+				lists[name] = w
 			}
 		}
-		return l
+		requireSigs, known := raw["require-sigs"].Value.(bool)
+		if _, ok := lists["substituters"]; !ok || !known {
+			return nil, false, unknown(ErrUnreadable)
+		}
+		return lists, requireSigs, nil
 	}
-	s.Client = lists()
-	s.RequireSigs, _ = raw["require-sigs"].Value.(bool)
+	if s.Client, s.RequireSigs, err = settings(); err != nil {
+		return s, err
+	}
 
 	var info struct {
 		Trusted any `json:"trusted"` // true, 1, or null for unknown
@@ -233,19 +260,16 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		err = nixJSON(ctx, dir, nil, &info, "store", "ping", "--json")
 	}
 	if errors.Is(err, ErrStopped) {
-		return s, false, stopped(err)
+		return s, unknown(err)
 	}
 	if err != nil { // it may be restarting, or there is none
 		s.NoTrust = "cannot tell whether the nix daemon trusts this user: " + saying(err).Error()
 	}
 	if err == nil && (info.Trusted == false || info.Trusted == 0.0) {
 		s.Untrusted = true
-		raw = nil
-		if err := nixJSON(ctx, dir, []string{"NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="}, &raw, show...); err != nil {
-			return s, false, stopped(err)
+		if s.Daemon, s.RequireSigs, err = settings("NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="); err != nil {
+			return s, err
 		}
-		s.Daemon = lists()
-		s.RequireSigs, _ = raw["require-sigs"].Value.(bool)
 	}
 	// Nix also trusts the keys it signs with itself.
 	for _, conf := range []nixconf.Settings{s.Client, s.Daemon} {
@@ -262,7 +286,7 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 	flake := FlakeDir(dir)
 	if elsewhere || flake == "" {
 		s.FlakeUnknown, s.NoSigCheck = true, "the toplevel is not the flake in this directory"
-		return s, true, nil
+		return s, nil
 	}
 	// Imported, not evaluated as a flake, which would fetch its inputs.
 	var conf map[string]any
@@ -279,11 +303,11 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 	case errors.As(err, &failed) && strings.Contains(string(failed.Stderr), "attribute 'nixConfig'"):
 		// It has none.
 	case errors.Is(err, ErrStopped):
-		return s, false, stopped(err)
+		return s, unknown(err)
 	default:
 		s.FlakeUnknown, s.NoSigCheck = true, "the flake's nixConfig cannot be read"
 	}
-	return s, true, nil
+	return s, nil
 }
 
 // NetrcFile is where nix looks for passwords, "" if it does not say.
@@ -385,7 +409,10 @@ func nixJSON(ctx context.Context, dir string, env []string, v any, args ...strin
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(out, v)
+	if json.Unmarshal(out, v) != nil {
+		return ErrUnreadable
+	}
+	return nil
 }
 
 // FlakeUpdate moves inputs of dir's flake.lock to their tips, copying nix's

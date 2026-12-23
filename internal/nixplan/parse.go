@@ -59,6 +59,9 @@ var (
 	reIgnoredSubs   = regexp.MustCompile(`ignoring untrusted flake configuration setting '(extra-)?(substituters|binary-caches)'`)
 	reCacheInfoDown = regexp.MustCompile(`unable to download '.*nix-cache-info'`)
 	reRateLimited   = regexp.MustCompile(`API rate limit exceeded`)
+	// SIGKILL or SIGTERM comes from outside, and a shell makes 128 + the signal of
+	// it. Not in the log of a builder, whose lines start with a ">".
+	reKilled = regexp.MustCompile(`^\s*(?:(?:● )?error: |Reason: ).*\bfailed (?:due to signal (?:9|15)|with exit code (?:137|143))\b`)
 )
 
 // Plan is the parsed result of one dry-run.
@@ -199,8 +202,10 @@ type NetworkCheckResult struct {
 	// NoPassword is a cache that turned nix away when it asked for
 	// NoPasswordFor, so that nix gave up.
 	NoPassword, NoPasswordFor string
-	Reason                    string
-	Evidence                  []string
+	// Killed is the derivation evaluation needed and whose build was killed.
+	Killed   string
+	Reason   string
+	Evidence []string
 }
 
 // CheckDegradedNetwork treats a substituter 5xx, a generic transport
@@ -218,6 +223,9 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		if anyLine(planText, reDaemonDied) {
 			return NetworkCheckResult{CannotJudge: true, DaemonDied: true, Reason: "the nix daemon died mid-plan - infrastructure, not this lock", Evidence: uniqHead(fiveXXEvidence(planText), 5)}
 		}
+		if drv := killedBuild(planText); drv != "" {
+			return NetworkCheckResult{CannotJudge: true, Killed: drv, Reason: "the build of " + drv + " was killed, and nix needs it to evaluate"}
+		}
 		return NetworkCheckResult{Reason: "evaluation failed"}
 	}
 	if anyLine(planText, reRateLimited) {
@@ -227,6 +235,21 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		return NetworkCheckResult{Incomplete: true, Reason: "a substituter was unreachable while nix planned", Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5)}
 	}
 	return NetworkCheckResult{}
+}
+
+// killedBuild is the derivation whose build was killed, "" if none was. Others
+// may have failed after it, because they need it.
+func killedBuild(planText string) string {
+	drv := "a package"
+	for line := range strings.Lines(planText) {
+		if named := reDrv.FindString(line); named != "" {
+			drv = named // some versions give the reason in the next line
+		}
+		if reKilled.MatchString(line) {
+			return drv
+		}
+	}
+	return ""
 }
 
 // TurnedAwayBy is the cache that wanted a password, if line says that.

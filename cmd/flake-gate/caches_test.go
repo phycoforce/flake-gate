@@ -49,7 +49,8 @@ func TestExecuteGate_WhichCachesCount(t *testing.T) {
 		"nobody has to sign":                    {plan: toFetch, config: conf("false", cache.URL), want: gate.Pass},
 		"the toplevel is another flake":         {plan: toFetch, config: conf("true", cache.URL), toplevel: "github:me/flake#x", want: gate.Pass},
 		"--cold, through a daemon that refuses": {plan: toFetch, config: conf("true", "https://a"), flake: asks, store: `{"trusted":false}`, opts: executeOptions{Cold: true}, want: gate.CannotJudge, says: "the nix daemon does not let this user add caches"},
-		"nix does not say":                      {plan: toBuild + toFetch, want: gate.Pass},
+		"nix does not say":                      {plan: toBuild + toFetch, want: gate.CannotJudge, says: "cannot tell which caches nix uses"},
+		"nix does not say, in CI":               {plan: toBuild + toFetch, ci: "true", opts: executeOptions{CI: true}, want: gate.CannotJudge, says: "cannot tell which caches nix uses"},
 	} {
 		dir := t.TempDir()
 		for file, data := range map[string]string{
@@ -112,7 +113,7 @@ func TestExecuteGate_WriteBaselineAsksAboutEverything(t *testing.T) {
 
 	for _, max := range []int{0, 1, 10} {
 		dir := t.TempDir()
-		stub := "#!/bin/sh\ncase $1 in build) printf '%s\\n' 'these 3 derivations will be built:' '" + strings.Join(plan, "' '") + "' >&2 ;; derivation) echo '{\"version\":4,\"derivations\":{" + strings.Join(drvs, ",") + "}}' ;; *) exit 1 ;; esac\n"
+		stub := "#!/bin/sh\n" + saysConfig + "case $1 in build) printf '%s\\n' 'these 3 derivations will be built:' '" + strings.Join(plan, "' '") + "' >&2 ;; derivation) echo '{\"version\":4,\"derivations\":{" + strings.Join(drvs, ",") + "}}' ;; *) exit 1 ;; esac\n"
 		if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +149,7 @@ func TestExecuteGate_WriteBaselineKeepsCachesOnlyNixCanAsk(t *testing.T) {
 	stub := `#!/bin/sh
 echo "$*" >>'` + dir + `/log'
 case "$1 $2" in
-"config show") echo '{"substituters":{"value":["https://public.example","s3://mine","s3://own"]}}' ;;
+"config show") echo '{"substituters":{"value":["https://public.example","s3://mine","s3://own"]},"require-sigs":{"value":true}}' ;;
 "eval "*) echo '{"extra-substituters":["s3://flake"]}' ;;
 "store info") echo '{}' ;;
 *) exit 1 ;;

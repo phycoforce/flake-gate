@@ -61,7 +61,7 @@ $ nix run github:phycoforce/flake-gate/v0.8.2 -- update --policy flake-gate.json
 
 Get `check` to pass on your current lock first. As long as it fails, every input is held for the same reason.
 
-`update` tries all inputs together. If that fails, it tries them one at a time, then looks for held inputs that pass together, because some only work with each other's new version. An input that cannot be fetched is held too. All of this happens in a scratch copy, and your `flake.lock` only changes once a lock has passed.
+`update` tries all inputs together. If that fails, it tries them one at a time, then looks for held inputs that pass together, because some only work with each other's new version. An input that cannot be fetched is held too. So is one that imports from a package whose build was killed, usually because memory ran out. All of this happens in a scratch copy, and your `flake.lock` only changes once a lock has passed.
 
 It works on the files git tracks, so `flake.lock` has to be one of them.
 

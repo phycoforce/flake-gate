@@ -11,6 +11,16 @@ import (
 // a process of their own.
 const asProgram = "FLAKE_GATE_TEST_AS_PROGRAM"
 
+// saysConfig is the part of a stub nix that names the caches nix goes by: the
+// one in $STUB_CACHE, and whatever this user adds.
+const saysConfig = `
+case "$1 $2 $3" in
+"config show --json") echo "{\"substituters\":{\"value\":[\"$STUB_CACHE\"]},\"require-sigs\":{\"value\":false}}"; exit ;;
+"store info --json") echo '{"trusted":true}'; exit ;;
+"eval --json "*) echo '{}'; exit ;;
+esac
+`
+
 func TestMain(m *testing.M) {
 	// Git sets these for a hook, and then every test would work on that repository.
 	for _, e := range os.Environ() {
