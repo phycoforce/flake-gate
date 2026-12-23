@@ -191,7 +191,7 @@ func TestExecuteUpdate_KeepsGoodInputsAndHoldsTheBrokenOne(t *testing.T) {
 // Only the input that needs the package is held, unless the current lock needs
 // it as well. Killed once, by accident, it passes at the second try.
 func TestExecuteUpdate_AKilledBuildOfAnImport(t *testing.T) {
-	const reason = "held: b (the build of pkg-k was killed, and nix needs it to evaluate - this machine may be short of memory; tried again next time)\n"
+	const reason = "held: b (the build of pkg-k was killed, and nix needs it to evaluate - maybe for lack of memory; tried again next time)\n"
 	for _, c := range []struct {
 		killed, once, inputs string
 		code                 int
@@ -234,7 +234,7 @@ func TestExecuteUpdate_AKilledFetchBlamesNoInput(t *testing.T) {
 		code       int
 		lock, says string
 	}{
-		"KILL": {2, "old old old", "nix was stopped while re-resolving a. No input was blamed or committed; re-run it. If that does not help, this machine may be short of memory."},
+		"KILL": {2, "old old old", "nix was stopped while re-resolving a. No input was blamed or committed; re-run it. If that does not help, there may not be enough memory."},
 		"ABRT": {0, "old old new", "| a | held | could not be fetched |"},
 		"SEGV": {0, "old old new", "| a | held | could not be fetched |"},
 	} {
@@ -274,17 +274,31 @@ func TestExecuteUpdate_AFailedCheckAfterAnOutage(t *testing.T) {
 	}
 }
 
-// Not a build this time, but nix itself, while it evaluates.
+// Not a build this time, but nix itself, in any of its calls.
 func TestExecuteUpdate_AKilledNixMayLackMemory(t *testing.T) {
+	for _, call := range []string{"build*)", `"derivation show")`} {
+		r := newRig(t)
+		nix := filepath.Join(filepath.Dir(r.log), "nix")
+		if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\n"+call+"\n", "\n"+call+"\nkill -KILL $$\n", 1)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
+			t.Errorf("%s: code %d, err %v, lock %s", call, code, err, r.state(t))
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "nix was stopped (signal: killed). No input was blamed or committed; re-run it. If that does not help, there may not be enough memory.\n") {
+			t.Errorf("%s: summary:\n%s", call, got)
+		}
+	}
+}
+
+// Killed with all of them, and then each on its own fails for its own reason.
+func TestExecuteUpdate_SaysWhyNothingCanBeFetched(t *testing.T) {
 	r := newRig(t)
-	nix := filepath.Join(filepath.Dir(r.log), "nix")
-	if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\nbuild*)\n", "\nbuild*)\nkill -KILL $$\n", 1)), 0o755); err != nil {
-		t.Fatal(err)
+	r.fetching(t, `case "$*" in *" a b "*) kill -KILL $$ ;; esac; echo "error: https://me:secret@h/x does not exist" >&2; exit 1`)
+	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil {
+		t.Errorf("code %d, err %v", code, err)
 	}
-	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
-		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
-	}
-	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "nix was stopped (signal: killed). No input was blamed or committed; re-run it. If that does not help, this machine may be short of memory.\n") {
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "no input could be fetched (exit status 1, error: https://me:xxxxx@h/x does not exist)") {
 		t.Errorf("summary:\n%s", got)
 	}
 }
@@ -298,7 +312,7 @@ func TestExecuteUpdate_AFailedCheckAfterAKilledBuild(t *testing.T) {
 	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
 		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
 	}
-	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "pkg-k-1.0.drv was killed, and nix needs it to evaluate. No input was blamed or committed; re-run it. If that does not help, this machine may be short of memory.\n") {
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "pkg-k-1.0.drv was killed, and nix needs it to evaluate. No input was blamed or committed; re-run it. If that does not help, there may not be enough memory.\n") {
 		t.Errorf("summary:\n%s", got)
 	}
 }

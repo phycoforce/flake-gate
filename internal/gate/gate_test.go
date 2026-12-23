@@ -719,14 +719,17 @@ func TestRun_WhoUsesTheCache(t *testing.T) {
 		want      Verdict
 		says      string
 	}{
-		"nix.conf has it, with options":     {config: nixconf.Sources{Client: nixconf.Settings{"substituters": {cache.URL + "/?priority=3"}}}, want: Pass},
-		"the flake asks for it, and may":    {config: nixconf.Sources{Flake: asks}, want: Pass},
-		"the flake asks for it, unheard":    {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks}, want: CannotJudge, says: "set acceptFlakeConfig"},
-		"the daemon does not trust us":      {config: nixconf.Sources{Flake: asks, Untrusted: true}, want: CannotJudge, says: "add those substituters and their public keys to /etc/nix/nix.conf (the nix daemon ignores this user's own): "},
-		"allowed, but nobody asks for it":   {config: nixconf.Sources{Client: nixconf.Settings{"trusted-substituters": {cache.URL}}}, want: CannotJudge, says: "nix does not use"},
-		"the system is for another machine": {elsewhere: true, want: Pass, says: "-- flake-gate: nix does not use " + cache.URL + " on this machine. Counted as cached because the policy lists it: served-pkg"},
-		"nix does not say what it uses":     {unknown: true, want: Pass},
-		"the toplevel is another flake":     {config: nixconf.Sources{FlakeUnknown: true}, want: Pass},
+		"nix.conf has it, with options":             {config: nixconf.Sources{Client: nixconf.Settings{"substituters": {cache.URL + "/?priority=3"}}}, want: Pass},
+		"the flake asks for it, and may":            {config: nixconf.Sources{Flake: asks}, want: Pass},
+		"the flake asks for it, unheard":            {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks}, want: CannotJudge, says: "set acceptFlakeConfig"},
+		"the daemon does not trust us":              {config: nixconf.Sources{Flake: asks, Untrusted: true}, want: CannotJudge, says: "add those substituters and their public keys to /etc/nix/nix.conf (the nix daemon ignores this user's own): "},
+		"the daemon would, if we asked":             {config: nixconf.Sources{Untrusted: true, Daemon: nixconf.Settings{"trusted-substituters": {cache.URL + "/"}}}, want: CannotJudge, says: "add those substituters to extra-substituters in this user's nix.conf, spelled as in /etc/nix/nix.conf"},
+		"unheard, and the daemon does not trust us": {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks, Untrusted: true}, want: CannotJudge, says: "nothing was judged; add those substituters and their public keys to /etc/nix/nix.conf (the nix daemon ignores this user's own)."},
+		"unheard, but the daemon would":             {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks, Untrusted: true, Daemon: nixconf.Settings{"trusted-substituters": {cache.URL}}}, want: CannotJudge, says: "nothing was judged; set acceptFlakeConfig in the policy"},
+		"allowed, but nobody asks for it":           {config: nixconf.Sources{Client: nixconf.Settings{"trusted-substituters": {cache.URL}}}, want: CannotJudge, says: "nix does not use"},
+		"the system is for another machine":         {elsewhere: true, want: Pass, says: "-- flake-gate: nix does not use " + cache.URL + " on this machine. Counted as cached because the policy lists it: served-pkg"},
+		"nix does not say what it uses":             {unknown: true, want: Pass},
+		"the toplevel is another flake":             {config: nixconf.Sources{FlakeUnknown: true}, want: Pass},
 	} {
 		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
 			PlanText: c.warning + plan, DerivationShowDocs: docs, Policy: testPolicy(t, []string{cache.URL}, 2000, 25), Elsewhere: c.elsewhere,

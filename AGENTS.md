@@ -79,8 +79,11 @@ Most wrong passes so far came from one of these.
 - Nix looks at output paths. The same package can have another `.drv`.
 - A dry run does not check signatures. Nix compiles what a cache signed with a
   key it does not trust.
-- A daemon that does not trust the user ignores their caches and passwords.
-  `--cold` does not go through the daemon, but a switch does.
+- A daemon that does not trust the user ignores their caches and passwords, but
+  not a shorter list of caches. `--cold` does not go through the daemon, but a
+  switch does.
+- Nix sets a flake's `nixConfig` in alphabetical order, so `substituters` throws
+  away what `extra-substituters` added.
 - Ctrl-C reaches Nix too. It then exits 1, as it does for a broken flake.
 - When memory runs out, the kernel often kills a build and not Nix. If the flake
   imports from that package, Nix calls it a failed evaluation.

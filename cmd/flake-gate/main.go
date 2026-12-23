@@ -217,7 +217,7 @@ func notRun(reason string, err error) (int, gate.Result) {
 	var failed *exec.ExitError
 	switch {
 	case errors.Is(err, nixexec.ErrStopped):
-		next, res.Stopped = gate.MaybeNoMemory, true
+		next = gate.MaybeNoMemory
 	case errors.Is(err, nixexec.ErrUnreadable):
 		next, res.Permanent = gate.UnreadableNix, true
 	case errors.As(err, &failed): // it asks nobody, so it will fail again

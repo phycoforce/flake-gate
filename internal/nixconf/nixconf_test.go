@@ -20,8 +20,8 @@ func TestEffective(t *testing.T) {
 			s:    Sources{Client: conf, Flake: Settings{"extra-substituters": {"https://b"}, "extra-trusted-public-keys": {"b-1:B"}}},
 			subs: []string{"https://a/", "https://b"}, keys: []string{"a-1:A", "b-1:B"}},
 		"the flake replaces": {
-			s:    Sources{Client: conf, Flake: Settings{"substituters": {"https://b"}, "trusted-public-keys": {"b-1:B"}, "extra-trusted-public-keys": {"c-1:C"}}},
-			subs: []string{"https://b"}, keys: []string{"b-1:B", "c-1:C"}},
+			s:    Sources{Client: conf, Flake: Settings{"substituters": {"https://b"}, "extra-substituters": {"https://c"}, "trusted-public-keys": {"b-1:B"}, "extra-trusted-public-keys": {"c-1:C"}}},
+			subs: []string{"https://b"}, keys: []string{"b-1:B"}},
 		"nix ignored one setting of the flake": {
 			s:    Sources{Client: conf, Flake: Settings{"extra-substituters": {"https://b"}, "extra-trusted-public-keys": {"b-1:B"}}},
 			said: ignored("extra-trusted-public-keys"), subs: []string{"https://a/", "https://b"}, keys: []string{"a-1:A"}},
@@ -39,7 +39,20 @@ func TestEffective(t *testing.T) {
 		"the daemon lets the user choose from its list": {
 			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://d", "https://e?x=1"}, "trusted-substituters": {"https://ok/"}},
 				Client: Settings{"substituters": {"https://ok", "https://d/", "https://e?x=1"}}},
-			subs: []string{"https://ok", "https://e?x=1"}},
+			subs: []string{"https://ok/", "https://e?x=1"}},
+		"the options may be in another order, and the slash before them missing": {
+			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://d/?b=2&a=1"}},
+				Client: Settings{"substituters": {"https://d?a=1&b=2", "https://d?a=1"}}},
+			subs: []string{"https://d/?b=2&a=1"}},
+		"an older daemon goes by the words, and nix says so": {
+			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://e", "https://d/?a=1"}},
+				Client: Settings{"substituters": {"https://e", "https://d?a=1"}}},
+			said: "warning: ignoring untrusted substituter 'https://d?a=1', you are not a trusted user.\n",
+			subs: []string{"https://e"}},
+		"what the user left out, the flake cannot bring back": {
+			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://d", "https://e"}, "trusted-substituters": {"https://ok/"}},
+				Client: Settings{"substituters": {"https://d"}}, Flake: Settings{"extra-substituters": {"https://e", "https://ok"}}},
+			subs: []string{"https://d", "https://ok/"}},
 		"allowed, but nobody asks for it": {
 			s:    Sources{Client: Settings{"substituters": {"https://a"}, "trusted-substituters": {"https://ok"}}},
 			subs: []string{"https://a"}},

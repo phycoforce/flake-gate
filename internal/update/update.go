@@ -215,7 +215,7 @@ func (r *run) update(targets []string) (*Judgement, error) {
 // holdUnfetchable follows a batch that could not be fetched. It holds the
 // inputs that cannot be on their own, and bumps the others. If none can, that
 // is an outage and not the inputs' fault.
-func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error) {
+func (r *run) holdUnfetchable(targets []string, why error) (*Judgement, error) {
 	if err := r.ws.Restore(); err != nil {
 		return nil, err
 	}
@@ -225,7 +225,7 @@ func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error)
 		}
 		return nil, fmt.Errorf("nix cannot read this flake: %w", err)
 	}
-	r.logf(">> flake-update: could not fetch every input (see above) - trying them one at a time")
+	r.logf(">> flake-update: could not fetch every input (%v) - trying them one at a time", why)
 	var rest []string
 	for _, name := range targets {
 		if err := r.ws.Restore(); err != nil {
@@ -238,6 +238,7 @@ func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error)
 		if err != nil {
 			r.logf(">> flake-update: HOLD %s: %s", name, notFetched)
 			r.results[name] = Input{Name: name, Status: Held, Reason: notFetched}
+			why = err
 		} else {
 			rest = append(rest, name)
 		}
@@ -248,7 +249,7 @@ func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error)
 	if len(rest) == 0 {
 		return &Judgement{
 			Verdict: nixplan.CannotJudge,
-			Reason:  "no input could be fetched (" + batch.Error() + "). If this is not an outage, check the address of the input and your access to it",
+			Reason:  "no input could be fetched (" + why.Error() + "). If this is not an outage, check the address of the input and your access to it",
 		}, nil
 	}
 	// Every candidate still has the held ones at their old version. If nix

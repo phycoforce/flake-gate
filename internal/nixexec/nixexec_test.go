@@ -263,10 +263,14 @@ func TestStartedBy_AnyThread(t *testing.T) {
 }
 
 func TestCrashed(t *testing.T) {
+	// A child inherits what is ignored, and another test leaves that behind.
+	caught := make(chan os.Signal, 1)
+	signal.Notify(caught, syscall.SIGINT, syscall.SIGHUP)
+	defer signal.Stop(caught)
 	for how, want := range map[string]bool{"kill -KILL $$": false, "kill -TERM $$": false, "kill -INT $$": false, "kill -HUP $$": false, "kill -ABRT $$": true, "kill -SEGV $$": true, "exit 1": false} {
 		err := exec.Command("sh", "-c", how).Run()
-		if Crashed(fmt.Errorf("%w (%w)", ErrStopped, err)) != want {
-			t.Errorf("%s: %v", how, !want)
+		if err == nil || Crashed(fmt.Errorf("%w (%w)", ErrStopped, err)) != want {
+			t.Errorf("%s: %v, %v", how, !want, err)
 		}
 	}
 	if Crashed(ErrStopped) {

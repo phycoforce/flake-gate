@@ -142,7 +142,7 @@ func TestCheck_AStoppedNixIsNoBrokenFlake(t *testing.T) {
 // it does not trust would go unnoticed.
 func TestCheck_WithoutTheConfigOfNixThereIsNoVerdict(t *testing.T) {
 	for how, says := range map[string]string{
-		"kill -KILL $$":                    "nix was stopped (signal: killed)\n   nothing was judged; re-run it. If that does not help, this machine may be short of memory.\n",
+		"kill -KILL $$":                    "nix was stopped (signal: killed)\n   nothing was judged; re-run it. If that does not help, there may not be enough memory.\n",
 		"echo 'error: broken' >&2; exit 1": "exit status 1, broken\n   nothing was judged; correct what nix complains about, in a nix.conf or in the arguments after --.\n",
 		"echo '{}'; exit":                  "its answer is not in a known form\n   nothing was judged; this gate cannot read this nix's output - update flake-gate, or run it with an older nix.\n",
 	} {

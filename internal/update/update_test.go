@@ -412,8 +412,13 @@ func TestRun_AStoppedNixBlamesNoInput(t *testing.T) {
 		}
 		return nil
 	}
-	if res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet); err != nil || outcome(res) != "a=held(a is broken) b=kept@new c=kept@new" {
+	var said strings.Builder
+	logf := func(format string, args ...any) { fmt.Fprintf(&said, format+"\n", args...) }
+	if res, err := Run(context.Background(), f, []string{"a", "b", "c"}, logf); err != nil || outcome(res) != "a=held(a is broken) b=kept@new c=kept@new" {
 		t.Errorf("only the first time: %s, %+v, %v", outcome(res), res.CannotJudge, err)
+	}
+	if !strings.Contains(said.String(), "could not fetch every input (nix was stopped (signal: killed)) - trying them one at a time") {
+		t.Errorf("said:\n%s", said.String())
 	}
 	// Combining is only for what is held already.
 	f = newFake("a", "b", "c")

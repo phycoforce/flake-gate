@@ -71,7 +71,6 @@ type Result struct {
 	Permanent   bool               // a cannot-judge that no re-run will clear
 	Refused     string             // set if the reason is packages signed with a key nix does not trust
 	Killed      string             // set if the reason is a package that was killed while evaluation built it
-	Stopped     bool               // the reason is that nix itself was stopped
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
 	Violations  []ViolationRow
@@ -225,7 +224,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	})
 	if len(buildDrvs) > maxBuilds || bootstrap {
 		if len(unused) > 0 {
-			return ignoredSubstituters(fmt.Sprintf("%d derivations to build", len(buildDrvs)), unused, health)
+			return ignoredSubstituters(fmt.Sprintf("%d derivations to build", len(buildDrvs)), unused, sources, health)
 		}
 		if !outage.any {
 			outage.advice = "check that nix uses these caches. If you expect that many builds, raise maxBuilds in the policy."
@@ -380,11 +379,15 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		names, subs := few(policy.SortedPnames(unusable)), shown(policy.SortedPnames(unusableSubs))
 		switch {
 		case len(unused) > 0:
-			return ignoredSubstituters(fmt.Sprintf("%d build(s) a cache serves would still compile locally", len(unusable)), unused, health)
+			return ignoredSubstituters(fmt.Sprintf("%d build(s) a cache serves would still compile locally", len(unusable)), unused, sources, health)
 		case !in.Elsewhere:
+			advice := "add those substituters and their public keys to " + nixConfOf(sources) + ": a cache in the policy is only asked, nix does not learn of it."
+			if sources.Allows(unusableSubs) {
+				advice = "add those substituters to extra-substituters in this user's nix.conf, spelled as in /etc/nix/nix.conf: the nix daemon allows them, but was not asked for them."
+			}
 			return cannotEverJudge(
 				fmt.Sprintf("nix does not use %s on this machine, and would compile what only comes from there: %s", strings.Join(subs, ", "), names),
-				"add those substituters and their public keys to "+nixConfOf(sources)+": a cache in the policy is only asked, nix does not learn of it. If this judges for another machine, set CI=1.", health)
+				advice+" If this judges for another machine, set CI=1.", health)
 		}
 		stderrLines = append(stderrLines, fmt.Sprintf("-- flake-gate: nix does not use %s on this machine. Counted as cached because the policy lists it: %s", strings.Join(subs, ", "), names))
 	}
@@ -602,8 +605,9 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 // UnreadableNix is the advice when no re-run can help.
 const UnreadableNix = "this gate cannot read this nix's output - update flake-gate, or run it with an older nix."
 
-// MaybeNoMemory is the advice when something was killed.
-const MaybeNoMemory = "re-run it. If that does not help, this machine may be short of memory."
+// MaybeNoMemory is the advice when something was killed, here or on a machine
+// that builds for this one.
+const MaybeNoMemory = "re-run it. If that does not help, there may not be enough memory."
 
 // outage is what the caches that gave no answer mean for the verdict.
 type outage struct {
@@ -693,10 +697,14 @@ func cannotEverJudge(reason, advice string, health []probe.Health) Result {
 
 // ignoredSubstituters is the verdict when the policy counts on caches nix will
 // not use: probing them says nothing about what a switch would fetch.
-func ignoredSubstituters(effect string, unused []string, health []probe.Health) Result {
+func ignoredSubstituters(effect string, unused []string, sources nixconf.Sources, health []probe.Health) Result {
+	advice := "add those substituters and their public keys to " + nixConfOf(sources) + "."
+	if !sources.Untrusted || sources.Allows(unused) {
+		advice = "set acceptFlakeConfig in the policy to trust this flake's nixConfig, or " + advice
+	}
 	return cannotEverJudge(
 		fmt.Sprintf("nix will not use %s (not in nix.conf, and this flake's nixConfig is not trusted) - %s", strings.Join(shown(unused), ", "), effect),
-		"set acceptFlakeConfig in the policy to trust this flake's nixConfig, or add those substituters and their public keys to nix.conf.", health)
+		advice, health)
 }
 
 // judgeRefused is the verdict on packages nix plans to fetch and will refuse.

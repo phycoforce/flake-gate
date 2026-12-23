@@ -381,7 +381,7 @@ func (c *candidate) Bump(ctx context.Context, inputs []string) error {
 		return errors.New("nix could not reach it and used an old copy")
 	case err != nil:
 		if said := errorLine.FindAllString(out, -1); len(said) > 0 {
-			return fmt.Errorf("%w, %s", err, strings.TrimSpace(said[len(said)-1]))
+			return fmt.Errorf("%w, %s", err, nixconf.WithoutPasswords(strings.TrimSpace(said[len(said)-1])))
 		}
 	}
 	return err
@@ -450,11 +450,13 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 	}
 	if res.Killed != "" && label != update.CurrentLock {
 		// The other inputs may not need that package.
-		return update.Judgement{Verdict: gate.Violation, Reason: "the build of " + res.Killed + " was killed, and nix needs it to evaluate - this machine may be short of memory; tried again next time", ByAccident: true}
+		return update.Judgement{Verdict: gate.Violation, Reason: "the build of " + res.Killed + " was killed, and nix needs it to evaluate - maybe for lack of memory; tried again next time", ByAccident: true}
 	}
 	switch res.Verdict {
 	case gate.CannotJudge:
-		j.Reason, j.Permanent, j.Killed, j.Log = res.Reason, res.Permanent, res.Killed != "" || res.Stopped, res.Stderr
+		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
+		// Whichever of its calls that was.
+		j.Killed = res.Killed != "" || strings.Contains(res.Reason, nixexec.ErrStopped.Error())
 		for _, h := range res.Health {
 			if !h.Up {
 				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", nixconf.Shown(h.Sub), h.Code))
