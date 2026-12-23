@@ -64,6 +64,7 @@ build*)
 	moved=$(sed -n '/"rev":"new"/s/.*"\([abc]\)-node".*/\1/p' flake.lock)
 	# With this input at "new", the flake imports from a package that needs too
 	# much memory. "current" is the lock everything starts from.
+	[ ! -e killed.nix ] || STUB_KILLED=" "
 	case " ${moved:-current} " in *"${STUB_KILLED:-none}"*)
 		[ "$STUB_KILLED_ONCE" = no ] || { [ -e "$STUB_LOG.killed" ] && STUB_KILLED=; touch "$STUB_LOG.killed"; }
 		[ -z "$STUB_KILLED" ] || { echo "error: builder for '/nix/store/0000000000000000000000000000000k-pkg-k-1.0.drv' failed due to signal 9 (Killed)" >&2; exit 1; } ;;
@@ -216,17 +217,59 @@ func TestExecuteUpdate_AKilledBuildOfAnImport(t *testing.T) {
 	}
 }
 
-// Nix runs out of memory while it fetches one input, which is not to blame.
-func TestExecuteUpdate_AKilledFetchBlamesNoInput(t *testing.T) {
-	r := newRig(t, "b")
+// fetching makes "nix flake update" do something else first.
+func (r *updateRig) fetching(t *testing.T, script string) {
+	t.Helper()
 	nix := filepath.Join(filepath.Dir(r.log), "nix")
-	if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\"flake update\")\n", "\"flake update\")\n[ \"$3 $4\" != 'a --log-format' ] || kill -KILL $$\n", 1)), 0o755); err != nil {
+	if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\"flake update\")\n", "\"flake update\")\n"+script+"\n", 1)), 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Nix runs out of memory while it fetches one input, which is not to blame. If
+// nix breaks down instead, the new version of that input is.
+func TestExecuteUpdate_AKilledFetchBlamesNoInput(t *testing.T) {
+	for signal, c := range map[string]struct {
+		code       int
+		lock, says string
+	}{
+		"KILL": {2, "old old old", "nix was stopped while re-resolving a. No input was blamed or committed; re-run it. If that does not help, this machine may be short of memory."},
+		"ABRT": {0, "old old new", "| a | held | could not be fetched |"},
+		"SEGV": {0, "old old new", "| a | held | could not be fetched |"},
+	} {
+		r := newRig(t, "b")
+		r.fetching(t, `[ "$3 $4" != "a --log-format" ] || kill -`+signal+` $$`)
+		if code, err := r.run(t, updateArgs{CI: true}); code != c.code || err != nil || r.state(t) != c.lock {
+			t.Errorf("%s: code %d, err %v, lock %s", signal, code, err, r.state(t))
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.says) {
+			t.Errorf("%s: summary:\n%s", signal, got)
+		}
+	}
+}
+
+// The current lock imports from a package that needs too much memory, and one
+// input is gone. The new versions of the others may do without that package.
+func TestExecuteUpdate_AKilledBuildDoesNotStopTheOthers(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("STUB_KILLED", "current")
+	t.Setenv("STUB_KILLED_ONCE", "no")
+	r.fetching(t, `case "$*" in *" a "*) echo "error: 404" >&2; exit 1 ;; esac`)
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "old new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+// The first check writes a file that nix cannot evaluate for lack of memory, and
+// so the second one fails. That is no reason to blame a lock.
+func TestExecuteUpdate_AFailedCheckAfterAKilledBuild(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("STUB_KILLED_ONCE", "no")
+	r.pol.Update.Checks = []policy.Check{{Name: "codegen", Run: "echo >killed.nix"}, {Name: "evaluate", Run: "false"}}
 	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
 		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
 	}
-	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "nix was stopped while re-resolving a, ") {
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "pkg-k-1.0.drv was killed, and nix needs it to evaluate. No input was blamed or committed; re-run it. If that does not help, this machine may be short of memory.\n") {
 		t.Errorf("summary:\n%s", got)
 	}
 }

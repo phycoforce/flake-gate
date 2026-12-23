@@ -138,6 +138,17 @@ func outcome(ctx context.Context, err error, said string) error {
 	return err
 }
 
+// Crashed tells a nix that broke down from one that was stopped from outside. The
+// first will do it again.
+func Crashed(err error) bool {
+	var ended *exec.ExitError
+	if !errors.As(err, &ended) || ended.Exited() {
+		return false
+	}
+	by := ended.Sys().(syscall.WaitStatus).Signal()
+	return !slices.Contains([]syscall.Signal{syscall.SIGKILL, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP}, by)
+}
+
 // output is outcome for a nix whose stdout matters.
 func output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	out, err := cmd.Output()
@@ -228,8 +239,9 @@ func saying(err error) error {
 // toplevel is another flake than that one. args are what nix build gets besides.
 func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string) (s nixconf.Sources, err error) {
 	unknown := func(err error) error { return fmt.Errorf("cannot tell which caches nix uses: %w", saying(err)) }
-	show := append([]string{"config", "show", "--json"}, settingsIn(args)...)
-	settings := func(env ...string) (lists nixconf.Settings, requireSigs bool, err error) {
+	settings := func(args []string, env ...string) (lists nixconf.Settings, requireSigs bool, err error) {
+		// This user may be the only one who has switched the command on.
+		show := append([]string{"config", "show", "--json", "--extra-experimental-features", "nix-command"}, args...)
 		var raw map[string]struct {
 			Value any `json:"value"`
 		}
@@ -248,7 +260,7 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		}
 		return lists, requireSigs, nil
 	}
-	if s.Client, s.RequireSigs, err = settings(); err != nil {
+	if s.Client, s.RequireSigs, err = settings(settingsIn(args)); err != nil {
 		return s, err
 	}
 
@@ -266,8 +278,8 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		s.NoTrust = "cannot tell whether the nix daemon trusts this user: " + saying(err).Error()
 	}
 	if err == nil && (info.Trusted == false || info.Trusted == 0.0) {
-		s.Untrusted = true
-		if s.Daemon, s.RequireSigs, err = settings("NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="); err != nil {
+		s.Untrusted = true // and then the daemon ignores args as well
+		if s.Daemon, s.RequireSigs, err = settings(nil, "NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="); err != nil {
 			return s, err
 		}
 	}

@@ -288,16 +288,19 @@ func TestCheckDegradedNetwork_KilledBuild(t *testing.T) {
 			t.Errorf("%s: got %+v", name, r)
 		}
 	}
-	if r := CheckDegradedNetwork("error: builder failed due to signal 9 (Killed)\n", 1); !r.CannotJudge || r.Killed == "" {
+	if r := CheckDegradedNetwork("       Reason: builder failed due to signal 9 (Killed).\n", 1); !r.CannotJudge || r.Killed == "" {
 		t.Errorf("without a name: got %+v", r)
 	}
 	for name, said := range map[string]string{
-		"it crashes":         before + reason("due to signal 11 (Segmentation fault)"),
-		"it aborts":          before + reason("due to signal 6 (Aborted)"),
-		"it fails":           before + reason("with exit code 1"),
-		"a longer exit code": before + reason("with exit code 1370"),
-		"in its own log":     before + reason("with exit code 1") + "       Last 2 log lines:\n       > error: builder for 'x' failed due to signal 9 (Killed)\n       > Reason: builder failed due to signal 9 (Killed).\n",
-		"in a trace":         "trace: builder for '" + slow + "' failed due to signal 9 (Killed)\nerror: broken\n",
+		"it crashes":                         before + reason("due to signal 11 (Segmentation fault)"),
+		"it aborts":                          before + reason("due to signal 6 (Aborted)"),
+		"it fails":                           before + reason("with exit code 1"),
+		"a longer exit code":                 before + reason("with exit code 1370"),
+		"in its own log":                     before + reason("with exit code 1") + "       Last 2 log lines:\n       > error: builder for 'x' failed due to signal 9 (Killed)\n       > Reason: builder failed due to signal 9 (Killed).\n",
+		"nix goes on, and another one fails": before + reason("due to signal 9 (Killed)") + "error: Cannot build '" + tool + "'.\n       Reason: builder failed with exit code 1.\n",
+		"another one failed before":          "error: builder for '" + tool + "' failed with exit code 1\n" + before + reason("due to signal 9 (Killed)"),
+		"lix, a git that was killed":         before + "       error: program 'git' failed due to signal 9 (Killed)\n",
+		"in a trace":                         "trace: builder for '" + slow + "' failed due to signal 9 (Killed)\nerror: broken\n",
 	} {
 		if r := CheckDegradedNetwork(said, 1); r.CannotJudge || r.Killed != "" {
 			t.Errorf("%s: got %+v, though the package is to blame", name, r)

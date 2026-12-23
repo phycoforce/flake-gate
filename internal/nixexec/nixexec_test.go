@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -212,8 +214,8 @@ func TestFlakeUpdate_StopsWhatNixStarted(t *testing.T) {
 		}
 		cancel()
 	}()
-	if _, err := FlakeUpdate(ctx, dir, ".#x", nil, false, io.Discard); err == nil {
-		t.Error("nix was stopped")
+	if _, err := FlakeUpdate(ctx, dir, ".#x", nil, false, io.Discard); err == nil || ctx.Err() == nil {
+		t.Fatalf("err %v, but nix was to run until it is stopped", err)
 	}
 	for range 2000 {
 		if stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", ssh)); err != nil || strings.Contains(string(stat), ") Z ") {
@@ -223,6 +225,50 @@ func TestFlakeUpdate_StopsWhatNixStarted(t *testing.T) {
 	}
 	_ = syscall.Kill(ssh, syscall.SIGKILL)
 	t.Error("what nix started goes on")
+}
+
+// Nix has many threads, and any of them may start something.
+func TestStartedBy_AnyThread(t *testing.T) {
+	started, done := make(chan int), make(chan struct{})
+	for range 3 {
+		go func() {
+			runtime.LockOSThread() // and never unlocked, so that each has its own
+			for range 2 {
+				cmd := exec.Command("sleep", "60")
+				if err := cmd.Start(); err != nil {
+					t.Error(err)
+					started <- 0
+					continue
+				}
+				defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+				started <- cmd.Process.Pid
+			}
+			<-done
+		}()
+	}
+	var all []int
+	for range 6 {
+		all = append(all, <-started)
+	}
+	got := startedBy(os.Getpid())
+	close(done)
+	for _, pid := range all {
+		if !slices.Contains(got, pid) {
+			t.Errorf("%d is not among %v", pid, got)
+		}
+	}
+}
+
+func TestCrashed(t *testing.T) {
+	for how, want := range map[string]bool{"kill -KILL $$": false, "kill -TERM $$": false, "kill -ABRT $$": true, "kill -SEGV $$": true, "exit 1": false} {
+		err := exec.Command("sh", "-c", how).Run()
+		if Crashed(fmt.Errorf("%w (%w)", ErrStopped, err)) != want {
+			t.Errorf("%s: %v", how, !want)
+		}
+	}
+	if Crashed(ErrStopped) {
+		t.Error("nix said that it was interrupted")
+	}
 }
 
 // nix applies saved trust even under accept-flake-config=false, which would

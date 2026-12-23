@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,10 +60,13 @@ var (
 	reIgnoredSubs   = regexp.MustCompile(`ignoring untrusted flake configuration setting '(extra-)?(substituters|binary-caches)'`)
 	reCacheInfoDown = regexp.MustCompile(`unable to download '.*nix-cache-info'`)
 	reRateLimited   = regexp.MustCompile(`API rate limit exceeded`)
-	// SIGKILL or SIGTERM comes from outside, and a shell makes 128 + the signal of
-	// it. Not in the log of a builder, whose lines start with a ">".
-	reKilled = regexp.MustCompile(`^\s*(?:(?:● )?error: |Reason: ).*\bfailed (?:due to signal (?:9|15)|with exit code (?:137|143))\b`)
+	// Not in the log of a builder, whose lines start with a ">".
+	reBuilderEnded = regexp.MustCompile(`^\s*(?:(?:● )?error: build(?:er for| of) .*|Reason: builder )\bfailed (due to signal [0-9]+|with exit code [0-9]+)`)
 )
+
+// killed are the ends of a builder that come from outside: SIGKILL or SIGTERM, or
+// what a shell makes of them.
+var killed = []string{"due to signal 9", "due to signal 15", "with exit code 137", "with exit code 143"}
 
 // Plan is the parsed result of one dry-run.
 type Plan struct {
@@ -237,19 +241,23 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 	return NetworkCheckResult{}
 }
 
-// killedBuild is the derivation whose build was killed, "" if none was. Others
-// may have failed after it, because they need it.
+// killedBuild is the derivation whose build was killed, "" if none was, or if
+// another one failed by itself. Those that need it fail after it.
 func killedBuild(planText string) string {
-	drv := "a package"
+	named, found := "a package", ""
 	for line := range strings.Lines(planText) {
-		if named := reDrv.FindString(line); named != "" {
-			drv = named // some versions give the reason in the next line
+		if drv := reDrv.FindString(line); drv != "" {
+			named = drv // some versions give the reason in the next line
 		}
-		if reKilled.MatchString(line) {
-			return drv
+		switch m := reBuilderEnded.FindStringSubmatch(line); {
+		case m == nil:
+		case !slices.Contains(killed, m[1]):
+			return ""
+		default:
+			found = named
 		}
 	}
-	return ""
+	return found
 }
 
 // TurnedAwayBy is the cache that wanted a password, if line says that.

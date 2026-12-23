@@ -396,7 +396,7 @@ func TestRun_AStoppedNixBlamesNoInput(t *testing.T) {
 		f.judge, f.unreadable = refuses("a"), c.unreadable
 		f.bumpErr = func(in []string) error { return c.bump[strings.Join(in, ",")] }
 		res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
-		if err != nil || res.CannotJudge == nil || !strings.HasPrefix(res.CannotJudge.Reason, "nix was stopped "+c.want+", maybe because") || len(res.Inputs) != 0 {
+		if err != nil || res.CannotJudge == nil || !res.CannotJudge.Killed || res.CannotJudge.Reason != "nix was stopped "+c.want || len(res.Inputs) != 0 {
 			t.Errorf("%s: %+v, %v", name, res, err)
 		}
 		if last := f.calls[len(f.calls)-1]; c.unreadable == nil && c.bump[strings.TrimPrefix(last, "bump ")] != killed {

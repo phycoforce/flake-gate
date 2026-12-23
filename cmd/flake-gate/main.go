@@ -207,11 +207,14 @@ var interrupted = gate.Result{Verdict: gate.CannotJudge, Reason: "interrupted"}
 func notRun(reason string, err error) (int, gate.Result) {
 	res := gate.Result{Verdict: gate.CannotJudge, Reason: reason + err.Error()}
 	next := "re-run it."
+	var failed *exec.ExitError
 	switch {
 	case errors.Is(err, nixexec.ErrStopped):
 		next = gate.MaybeNoMemory
 	case errors.Is(err, nixexec.ErrUnreadable):
 		next, res.Permanent = gate.UnreadableNix, true
+	case errors.As(err, &failed): // it asks nobody, so it will fail again
+		next, res.Permanent = "run nix config show --json, and fix what it complains about.", true
 	case errors.Is(err, exec.ErrNotFound):
 		next = "nix has to be on your PATH."
 	}

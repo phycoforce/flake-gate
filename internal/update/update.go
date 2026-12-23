@@ -44,6 +44,7 @@ type Judgement struct {
 	ByAccident bool
 	// The rest is only set on CannotJudge.
 	Permanent bool     // no re-run will clear it
+	Killed    bool     // nix or a build was killed, which is no outage
 	Down      []string // unreachable substituters
 	Log       []string // the gate's own explanation
 }
@@ -250,7 +251,8 @@ func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error)
 		}, nil
 	}
 	// Every candidate still has the held ones at their old version. If nix
-	// cannot get that either, nothing can be judged.
+	// cannot get that either, nothing can be judged. A killed build is no sign of
+	// that, and a new version may do without it.
 	j, err := r.judge(CurrentLock)
 	if err != nil {
 		return nil, err
@@ -258,7 +260,7 @@ func (r *run) holdUnfetchable(targets []string, batch error) (*Judgement, error)
 	if err := r.ws.Restore(); err != nil {
 		return nil, err
 	}
-	if j.Verdict == nixplan.CannotJudge {
+	if j.Verdict == nixplan.CannotJudge && !j.Killed {
 		return &j, nil
 	}
 	err = r.bump(rest)
@@ -462,8 +464,8 @@ func (r *run) undecided(err error, when string) (*Judgement, error) {
 		return nil, r.ctx.Err()
 	case errors.Is(err, ErrRateLimited):
 		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "GitHub API rate-limited " + when}, nil
-	case errors.Is(err, nixexec.ErrStopped):
-		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "nix was stopped " + when + ", maybe because this machine is short of memory"}, nil
+	case errors.Is(err, nixexec.ErrStopped) && !nixexec.Crashed(err):
+		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "nix was stopped " + when, Killed: true}, nil
 	}
 	return nil, nil
 }

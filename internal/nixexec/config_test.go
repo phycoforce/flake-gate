@@ -99,6 +99,29 @@ func TestConfigSources_NoAnswerIsAnError(t *testing.T) {
 	}
 }
 
+// The daemon does not know what this user has switched on, and ignores the caches
+// this user asks for.
+func TestConfigSources_AsksWhatAnUntrustedUserGets(t *testing.T) {
+	dir := t.TempDir()
+	stub := `#!/bin/sh
+case "$1 $NIX_USER_CONF_FILES $*" in
+"store "*) echo '{"trusted":false}'; exit ;;
+"config /dev/null "*https://mine*) echo "error: the daemon was asked for them" >&2; exit 1 ;;
+"config /dev/null "*"--extra-experimental-features nix-command"*) echo '{"substituters":{"value":["https://daemon"]},"require-sigs":{"value":true}}' ;;
+"config /dev/null "*) echo "error: experimental Nix feature 'nix-command' is disabled" >&2; exit 1 ;;
+"config "*https://mine*) echo '{"substituters":{"value":["https://daemon","https://mine"]},"require-sigs":{"value":true}}' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	s, err := ConfigSources(context.Background(), dir, true, []string{"--option", "extra-substituters", "https://mine"})
+	if got := s.Effective("").Substituters; err != nil || !slices.Equal(got, []string{"https://daemon"}) {
+		t.Errorf("got %v, %v", got, err)
+	}
+}
+
 func TestConfigSources_SaysWhyNixDoesNotAnswer(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\necho 'error: https://me:secret@h is not a setting' >&2\nexit 1\n"), 0o755); err != nil {
