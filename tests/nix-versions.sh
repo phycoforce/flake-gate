@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs `flake-gate check` on tests/flake under several Nix and Lix versions,
 # and `flake-gate update` on a flake that imports from a package. Then a local
-# update has to keep the user's access tokens, and a stopped Nix is no verdict.
+# update has to keep the user's access tokens, and neither a stopped Nix nor a
+# killed build of an import is a verdict.
 # Their plan and derivation formats differ; the answer must not.
 #
 # Usage: tests/nix-versions.sh <flake-gate binary>
@@ -90,6 +91,11 @@ cat >"$work/slow/flake.nix" <<'EOF'
 { outputs = _: { x = let l = builtins.genList (n: n) 10000; in builtins.foldl' (a: _: builtins.foldl' (b: c: b + c) a l) 0 l; }; }
 EOF
 echo '{"toplevel": "path:.#x"}' >"$work/slow/policy.json"
+# The kernel kills this build, as it does when memory runs out.
+mkdir "$work/killed"
+cat >"$work/killed/flake.nix" <<'EOF'
+{ outputs = _: { x = import (derivation { name = "test-killed-1.0"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "ulimit -t 1; while :; do :; done" ]; }); }; }
+EOF
 printf '#!/bin/sh\necho borrowed\n' >"$work/bin/gh"
 chmod +x "$work/bin/gh"
 
@@ -153,6 +159,16 @@ for spec in "${versions[@]}"; do
     echo "ok    $version, stopped"
   else
     echo "FAIL  $version, stopped (exit $rc)"
+    tail -n 20 "$work/log"
+    failed=1
+  fi
+
+  rc=0
+  PATH="$nix/bin:$PATH" "$gate" check --cold --repo "$work/killed" --policy "$work/slow/policy.json" >"$work/log" 2>&1 || rc=$?
+  if [ "$rc" -eq 2 ] && grep -q "the build of .*-test-killed-1.0.drv was killed" "$work/log"; then
+    echo "ok    $version, killed build"
+  else
+    echo "FAIL  $version, killed build (exit $rc)"
     tail -n 20 "$work/log"
     failed=1
   fi

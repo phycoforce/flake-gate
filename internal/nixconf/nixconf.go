@@ -35,6 +35,8 @@ type Config struct {
 	Substituters []string
 	Keys         []string // one per name
 	CheckSigs    bool
+	// The flake's nixConfig sets these, which replaces what anybody else says.
+	FlakesSubstituters, FlakesKeys bool
 }
 
 const (
@@ -46,28 +48,64 @@ const (
 // Effective combines the sources. said is what nix printed while it planned:
 // it names every setting of the flake that it ignored.
 func (s Sources) Effective(said string) Config {
-	wants := func(name string) []string {
-		list := s.Client[name]
+	wants := func(name string) (list []string, flakes bool) {
 		accepted := func(n string) ([]string, bool) {
 			v, set := s.Flake[n]
 			return v, set && !strings.Contains(said, "ignoring untrusted flake configuration setting '"+n+"'")
 		}
 		if v, ok := accepted(name); ok {
-			list = v // replaces, unlike the one with extra-
+			return v, true // nix sets the one with extra- first, and this replaces it
 		}
 		if v, ok := accepted("extra-" + name); ok {
-			list = slices.Concat(list, v)
+			return slices.Concat(s.Client[name], v), false
 		}
-		return list
+		return s.Client[name], false
 	}
-	c := Config{Substituters: wants(substituters), Keys: wants(keys), CheckSigs: s.RequireSigs}
+	c := Config{CheckSigs: s.RequireSigs}
+	c.Substituters, c.FlakesSubstituters = wants(substituters)
+	c.Keys, c.FlakesKeys = wants(keys)
 	if s.Untrusted {
 		c.Keys = s.Daemon[keys]
-		allowed := Without(c.Substituters, Without(c.Substituters, s.Daemon[mayAskFor]))
-		c.Substituters = slices.Concat(s.Daemon[substituters], Without(allowed, s.Daemon[substituters]))
+		// Nix tells the daemon twice, the first time without the flake's settings.
+		// Each list replaces the one before it.
+		first := allowed(s.Client[substituters], slices.Concat(s.Daemon[substituters], s.Daemon[mayAskFor]))
+		// Before 2.34, a daemon goes by the exact words. Then nix says what it ignored.
+		heard := slices.DeleteFunc(slices.Clone(c.Substituters), func(u string) bool {
+			return strings.Contains(said, "ignoring untrusted substituter '"+u+"'")
+		})
+		c.Substituters = allowed(heard, slices.Concat(first, s.Daemon[mayAskFor]))
 	}
 	c.Keys = firstOfEachName(c.Keys)
 	return c
+}
+
+// Allows: a daemon that does not trust this user has all of these in its lists.
+func (s Sources) Allows(subs []string) bool {
+	return len(Without(subs, slices.Concat(s.Daemon[substituters], s.Daemon[mayAskFor]))) == 0
+}
+
+// allowed is what a daemon takes of a list from a user it does not trust: only
+// what is in its own, options included. A slash may be missing at the end.
+func allowed(list, own []string) []string {
+	var out []string
+	for _, u := range list {
+		i := slices.IndexFunc(own, func(o string) bool {
+			return spelled(o, "") == spelled(u, "") || spelled(o, "") == spelled(u, "/")
+		})
+		if i >= 0 && !slices.Contains(out, own[i]) {
+			out = append(out, own[i])
+		}
+	}
+	return out
+}
+
+// spelled is an address with its options in order, as nix compares them since
+// 2.34, and with end before them.
+func spelled(sub, end string) string {
+	address, options, _ := strings.Cut(sub, "?")
+	list := strings.Split(options, "&")
+	slices.Sort(list)
+	return address + end + "?" + strings.Join(list, "&")
 }
 
 // firstOfEachName: nix keeps one key per name, the first. A cache with a new

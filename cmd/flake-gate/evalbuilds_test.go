@@ -33,7 +33,8 @@ func importRig(t *testing.T, downFor int64, has func(string) bool, verbose, show
 		cachetest.Answer(w, r, has)
 	}))
 	t.Cleanup(cache.Close)
-	stub := `#!/bin/sh
+	t.Setenv("STUB_CACHE", cache.URL)
+	stub := "#!/bin/sh" + saysConfig + `
 cd '` + dir + `'
 case "$1 $*" in
 build*-vvv*) echo x >>verbose; ` + verbose + ` ;;

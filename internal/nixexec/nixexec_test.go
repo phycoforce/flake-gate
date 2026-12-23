@@ -3,12 +3,17 @@ package nixexec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -189,6 +194,87 @@ func TestFlakeUpdate_AsksNixToStop(t *testing.T) {
 	}
 	if _, err := os.Stat(dir + "/asked"); err != nil {
 		t.Error("nix was killed")
+	}
+}
+
+// Nix stops its git, but not the ssh of that, which waits for its server.
+func TestFlakeUpdate_StopsWhatNixStarted(t *testing.T) {
+	dir := t.TempDir()
+	stub := "#!/bin/sh\ncd '" + dir + "'\ntrap 'kill -KILL $git; wait $git; exit 1' TERM\nsh -c 'sleep 60 & echo $! >pid; mv pid ssh; wait' >/dev/null 2>&1 &\ngit=$!\nwait\n"
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithCancel(context.Background())
+	var ssh int
+	go func() {
+		for ssh == 0 {
+			time.Sleep(time.Millisecond)
+			data, _ := os.ReadFile(dir + "/ssh")
+			ssh, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		cancel()
+	}()
+	if _, err := FlakeUpdate(ctx, dir, ".#x", nil, false, io.Discard); err == nil || ctx.Err() == nil {
+		t.Fatalf("err %v, but nix was to run until it is stopped", err)
+	}
+	for range 2000 {
+		if stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", ssh)); err != nil || strings.Contains(string(stat), ") Z ") {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = syscall.Kill(ssh, syscall.SIGKILL)
+	t.Error("what nix started goes on")
+}
+
+// Nix has many threads, and any of them may start something.
+func TestStartedBy_AnyThread(t *testing.T) {
+	started, done := make(chan int), make(chan struct{})
+	var threads sync.WaitGroup
+	defer threads.Wait()
+	for range 3 {
+		threads.Go(func() {
+			runtime.LockOSThread() // and never unlocked, so that each has its own
+			for range 2 {
+				cmd := exec.Command("sleep", "60")
+				if err := cmd.Start(); err != nil {
+					t.Error(err)
+					started <- 0
+					continue
+				}
+				defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+				started <- cmd.Process.Pid
+			}
+			<-done
+		})
+	}
+	var all []int
+	for range 6 {
+		all = append(all, <-started)
+	}
+	got := startedBy(os.Getpid())
+	close(done)
+	for _, pid := range all {
+		if !slices.Contains(got, pid) {
+			t.Errorf("%d is not among %v", pid, got)
+		}
+	}
+}
+
+func TestCrashed(t *testing.T) {
+	// A child inherits what is ignored, and another test leaves that behind.
+	caught := make(chan os.Signal, 1)
+	signal.Notify(caught, syscall.SIGINT, syscall.SIGHUP)
+	defer signal.Stop(caught)
+	for how, want := range map[string]bool{"kill -KILL $$": false, "kill -TERM $$": false, "kill -INT $$": false, "kill -HUP $$": false, "kill -ABRT $$": true, "kill -SEGV $$": true, "exit 1": false} {
+		err := exec.Command("sh", "-c", how).Run()
+		if err == nil || Crashed(fmt.Errorf("%w (%w)", ErrStopped, err)) != want {
+			t.Errorf("%s: %v, %v", how, !want, err)
+		}
+	}
+	if Crashed(ErrStopped) {
+		t.Error("nix said that it was interrupted")
 	}
 }
 

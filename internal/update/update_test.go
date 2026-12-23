@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/nixplan"
 )
 
@@ -268,7 +269,7 @@ func TestRun_AFailedCheckGetsASecondChance(t *testing.T) {
 			f.judge = func(string, map[string]string) Judgement {
 				if first {
 					first = false
-					return Judgement{Verdict: nixplan.Violation, Reason: "flake check failed", FromCheck: fromCheck}
+					return Judgement{Verdict: nixplan.Violation, Reason: "flake check failed", ByAccident: fromCheck}
 				}
 				return pass
 			}
@@ -372,6 +373,85 @@ func TestRun_CannotJudgeBlamesNoInput(t *testing.T) {
 		}
 		if last := f.calls[len(f.calls)-1]; strings.HasPrefix(name, "batch") && len(f.calls) > 2 || strings.Contains(last, "a,b") && strings.HasPrefix(name, "bisect") {
 			t.Errorf("%s: went on after the outage: %v", name, f.calls)
+		}
+	}
+}
+
+// A nix that was killed, for lack of memory perhaps, says nothing about an input.
+func TestRun_AStoppedNixBlamesNoInput(t *testing.T) {
+	killed := fmt.Errorf("%w (signal: killed)", nixexec.ErrStopped)
+	gone := errors.New("404")
+	for name, c := range map[string]struct {
+		bump       map[string]error // by the names of the inputs
+		unreadable error
+		want       string // in the reason
+	}{
+		"all together":              {map[string]error{"a,b,c": killed}, nil, "while resolving inputs"},
+		"one of a failed batch":     {map[string]error{"b": killed}, nil, "while re-resolving b"},
+		"one of those it can fetch": {map[string]error{"a,b,c": gone, "a": gone, "b": killed}, nil, "while resolving b"},
+		"the rest together":         {map[string]error{"a,b,c": gone, "a": gone, "b,c": killed}, nil, "while resolving inputs"},
+		"at the flake":              {map[string]error{"a,b,c": gone}, killed, "while reading this flake"},
+	} {
+		f := newFake("a", "b", "c")
+		f.judge, f.unreadable = refuses("a"), c.unreadable
+		f.bumpErr = func(in []string) error { return c.bump[strings.Join(in, ",")] }
+		res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
+		if err != nil || res.CannotJudge == nil || !res.CannotJudge.Killed || res.CannotJudge.Reason != "nix was stopped "+c.want || len(res.Inputs) != 0 {
+			t.Errorf("%s: %+v, %v", name, res, err)
+		}
+		if last := f.calls[len(f.calls)-1]; c.unreadable == nil && c.bump[strings.TrimPrefix(last, "bump ")] != killed {
+			t.Errorf("%s: went on: %v", name, f.calls)
+		}
+	}
+	// Killed once, with all of them. Each on its own is less work.
+	f := newFake("a", "b", "c")
+	f.judge = refuses("a")
+	f.bumpErr = func([]string) error {
+		if len(f.calls) == 1 {
+			return killed
+		}
+		return nil
+	}
+	var said strings.Builder
+	logf := func(format string, args ...any) { fmt.Fprintf(&said, format+"\n", args...) }
+	if res, err := Run(context.Background(), f, []string{"a", "b", "c"}, logf); err != nil || outcome(res) != "a=held(a is broken) b=kept@new c=kept@new" {
+		t.Errorf("only the first time: %s, %+v, %v", outcome(res), res.CannotJudge, err)
+	}
+	if !strings.Contains(said.String(), "could not fetch every input (nix was stopped (signal: killed)) - trying them one at a time") {
+		t.Errorf("said:\n%s", said.String())
+	}
+	// Combining is only for what is held already.
+	f = newFake("a", "b", "c")
+	f.judge = refuses("a", "b")
+	f.bumpErr = func(in []string) error {
+		if len(in) == 2 {
+			return killed
+		}
+		return nil
+	}
+	if res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet); err != nil || outcome(res) != "a=held(a is broken) b=held(b is broken) c=kept@new" {
+		t.Errorf("while combining: %s, %v", outcome(res), err)
+	}
+}
+
+// The signal that ends the run also stops nix, which is no verdict to report.
+func TestRun_AnInterruptIsNotAStoppedNix(t *testing.T) {
+	for _, at := range []string{"a,b", "a"} {
+		for _, why := range []error{nixexec.ErrStopped, ErrRateLimited, nil} {
+			ctx, cancel := context.WithCancel(context.Background())
+			f := newFake("a", "b")
+			f.judge = refuses("b")
+			f.bumpErr = func(in []string) error {
+				if strings.Join(in, ",") == at {
+					cancel()
+					return why
+				}
+				return nil
+			}
+			if res, err := Run(ctx, f, []string{"a", "b"}, quiet); !errors.Is(err, context.Canceled) || res.CannotJudge != nil {
+				t.Errorf("%s, %v: %+v, %v", at, why, res, err)
+			}
+			cancel()
 		}
 	}
 }

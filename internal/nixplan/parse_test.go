@@ -263,3 +263,51 @@ func TestParse_RealCapturedPlan(t *testing.T) {
 		t.Fatalf("real-plan.txt: BuildDrvs() = %d, want 10", len(p.BuildDrvs()))
 	}
 }
+
+// What each version says about a build of an import that was killed. The daemon
+// uses its own words, whatever nix asks it.
+func TestCheckDegradedNetwork_KilledBuild(t *testing.T) {
+	const slow, tool = "/nix/store/n74d4i153bzfbsix6n771vgb1y8k82gn-test-slow-1.0.drv", "/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-test-tool-1.0.drv"
+	before := "building '" + slow + "'...\nerror:\n       … while evaluating derivation 'x'\n\n"
+	reason := func(how string) string {
+		return "       error: Cannot build '" + slow + "'.\n       Reason: builder failed " + how + ".\n       Output paths:\n         /nix/store/9xq6qm4bl2s94j3a176zp4kpc7bqp1v1-test-slow-1.0\n"
+	}
+	for name, said := range map[string]string{
+		"nix 2.28, lix":         before + "       error: builder for '" + slow + "' failed due to signal 9 (Killed)\n",
+		"nix 2.30":              before + reason("due to signal 9 (Killed)"),
+		"nix 2.28, by a shell":  before + "       error: builder for '" + slow + "' failed with exit code 137;\n       last 1 log lines:\n       > Killed\n",
+		"nix 2.30, by a shell":  before + reason("with exit code 137"),
+		"SIGTERM":               before + reason("due to signal 15 (Terminated)"),
+		"SIGTERM, by a shell":   before + reason("with exit code 143"),
+		"nix 2.28, needed by":   "error: builder for '" + slow + "' failed due to signal 9 (Killed)\nerror:\n       error: 1 dependencies of derivation '" + tool + "' failed to build\n",
+		"nix 2.30, needed by":   strings.TrimLeft(reason("due to signal 9 (Killed)"), " ") + "error:\n       error: Cannot build '" + tool + "'.\n       Reason: 1 dependency failed.\n",
+		"lix, one of several":   "error:\n       ● error: builder for '" + slow + "' failed due to signal 9 (Killed)\n",
+		"on another machine":    "error: build of '" + slow + "' on 'ssh://h' failed: builder for '" + slow + "' failed due to signal 9 (Killed)\n" + before + reason("with exit code 1"),
+		"its log quotes others": before + reason("due to signal 9 (Killed)") + "       Last 2 log lines:\n       > error: builder for '" + tool + "' failed with exit code 1\n       > Reason: builder failed with exit code 1.\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || r.Killed != slow || !strings.Contains(r.Reason, slow) {
+			t.Errorf("%s: got %+v", name, r)
+		}
+	}
+	if r := CheckDegradedNetwork("       Reason: builder failed due to signal 9 (Killed).\n", 1); !r.CannotJudge || r.Killed == "" {
+		t.Errorf("without a name: got %+v", r)
+	}
+	for name, said := range map[string]string{
+		"it crashes":                         before + reason("due to signal 11 (Segmentation fault)"),
+		"it aborts":                          before + reason("due to signal 6 (Aborted)"),
+		"it fails":                           before + reason("with exit code 1"),
+		"a longer exit code":                 before + reason("with exit code 1370"),
+		"in its own log":                     before + "       error: Cannot build '" + slow + "'.\n       Reason: timed out after 2 seconds.\n" + "       Last 2 log lines:\n       > error: builder for 'x' failed due to signal 9 (Killed)\n       > Reason: builder failed due to signal 9 (Killed).\n",
+		"nix goes on, and another one fails": before + reason("due to signal 9 (Killed)") + "error: Cannot build '" + tool + "'.\n       Reason: builder failed with exit code 1.\n",
+		"another one failed before":          "error: builder for '" + tool + "' failed with exit code 1\n" + before + reason("due to signal 9 (Killed)"),
+		"lix, a git that was killed":         before + "       error: program 'git' failed due to signal 9 (Killed)\n",
+		"in a trace":                         "trace: builder for '" + slow + "' failed due to signal 9 (Killed)\nerror: broken\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.CannotJudge || r.Killed != "" {
+			t.Errorf("%s: got %+v, though the package is to blame", name, r)
+		}
+	}
+	if r := CheckDegradedNetwork("error: unable to download 'https://h/x': HTTP error 502\n"+reason("due to signal 9 (Killed)"), 1); r.Killed != "" || !r.CannotJudge {
+		t.Errorf("an outage is worth waiting for: got %+v", r)
+	}
+}

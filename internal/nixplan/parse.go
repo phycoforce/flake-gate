@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,7 +60,13 @@ var (
 	reIgnoredSubs   = regexp.MustCompile(`ignoring untrusted flake configuration setting '(extra-)?(substituters|binary-caches)'`)
 	reCacheInfoDown = regexp.MustCompile(`unable to download '.*nix-cache-info'`)
 	reRateLimited   = regexp.MustCompile(`API rate limit exceeded`)
+	// Not in the log of a builder, whose lines start with a ">".
+	reBuilderEnded = regexp.MustCompile(`^\s*(?:(?:● )?error: build(?:er for| of) .*|Reason: builder )\bfailed (due to signal [0-9]+|with exit code [0-9]+)`)
 )
+
+// killed are the ends of a builder that come from outside: SIGKILL or SIGTERM, or
+// what a shell makes of them.
+var killed = []string{"due to signal 9", "due to signal 15", "with exit code 137", "with exit code 143"}
 
 // Plan is the parsed result of one dry-run.
 type Plan struct {
@@ -199,8 +206,10 @@ type NetworkCheckResult struct {
 	// NoPassword is a cache that turned nix away when it asked for
 	// NoPasswordFor, so that nix gave up.
 	NoPassword, NoPasswordFor string
-	Reason                    string
-	Evidence                  []string
+	// Killed is the derivation evaluation needed and whose build was killed.
+	Killed   string
+	Reason   string
+	Evidence []string
 }
 
 // CheckDegradedNetwork treats a substituter 5xx, a generic transport
@@ -218,6 +227,9 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		if anyLine(planText, reDaemonDied) {
 			return NetworkCheckResult{CannotJudge: true, DaemonDied: true, Reason: "the nix daemon died mid-plan - infrastructure, not this lock", Evidence: uniqHead(fiveXXEvidence(planText), 5)}
 		}
+		if drv := killedBuild(planText); drv != "" {
+			return NetworkCheckResult{CannotJudge: true, Killed: drv, Reason: "the build of " + drv + " was killed, and nix needs it to evaluate"}
+		}
 		return NetworkCheckResult{Reason: "evaluation failed"}
 	}
 	if anyLine(planText, reRateLimited) {
@@ -227,6 +239,31 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		return NetworkCheckResult{Incomplete: true, Reason: "a substituter was unreachable while nix planned", Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5)}
 	}
 	return NetworkCheckResult{}
+}
+
+// killedBuild is the derivation whose build was killed, "" if none was, or if
+// another one failed by itself. Those that need it fail after it.
+func killedBuild(planText string) string {
+	named, found := "a package", ""
+	wasKilled := map[string]bool{} // of all whose builder failed
+	for line := range strings.Lines(planText) {
+		if drv := reDrv.FindString(line); drv != "" {
+			named = drv // some versions give the reason in the next line
+		}
+		if m := reBuilderEnded.FindStringSubmatch(line); m != nil {
+			// Killed on another machine, it is reported again with an exit code.
+			wasKilled[named] = wasKilled[named] || slices.Contains(killed, m[1])
+			if wasKilled[named] {
+				found = named
+			}
+		}
+	}
+	for _, was := range wasKilled {
+		if !was {
+			return ""
+		}
+	}
+	return found
 }
 
 // TurnedAwayBy is the cache that wanted a password, if line says that.

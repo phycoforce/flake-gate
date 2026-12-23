@@ -180,11 +180,18 @@ type executeOptions struct {
 // retryPause is how long to wait before asking a server again.
 var retryPause = time.Second
 
+// nixConfig asks nix which caches and keys it goes by. For a daemon that does not
+// trust this user, the arguments can only leave caches out, but CI usually judges
+// for a machine with another one.
+func nixConfig(ctx context.Context, opts executeOptions) (nixconf.Sources, error) {
+	return nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs, opts.CI || inCI())
+}
+
 // onlyNixCanAsk lists the caches nix is configured with that no policy can name
 // usefully. Without them, what they have would be recorded in the baseline.
 func onlyNixCanAsk(ctx context.Context, opts executeOptions) ([]string, error) {
-	sources, ok, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
-	if !ok {
+	sources, err := nixConfig(ctx, opts)
+	if err != nil {
 		return nil, err
 	}
 	if !opts.Policy.AcceptFlakeConfig {
@@ -207,9 +214,14 @@ var interrupted = gate.Result{Verdict: gate.CannotJudge, Reason: "interrupted"}
 func notRun(reason string, err error) (int, gate.Result) {
 	res := gate.Result{Verdict: gate.CannotJudge, Reason: reason + err.Error()}
 	next := "re-run it."
+	var failed *exec.ExitError
 	switch {
 	case errors.Is(err, nixexec.ErrStopped):
-		next = "re-run it. If that does not help, this machine may be short of memory."
+		next = gate.MaybeNoMemory
+	case errors.Is(err, nixexec.ErrUnreadable):
+		next, res.Permanent = gate.UnreadableNix, true
+	case errors.As(err, &failed): // it asks nobody, so it will fail again
+		next, res.Permanent = "correct what nix complains about, in a nix.conf or in the arguments after --.", true
 	case errors.Is(err, exec.ErrNotFound):
 		next = "nix has to be on your PATH."
 	}
@@ -344,7 +356,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			return nixexec.DerivationShow(ctx, opts.Repo, store, drvs, 300)
 		},
 		NixConfig: func() (nixconf.Sources, bool) {
-			s, ok, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+			s, err := nixConfig(ctx, opts)
 			configErr = err
 			if s.NoTrust != "" {
 				if store == "" && !slices.Contains(opts.ExtraArgs, "--store") && !opts.CI && !inCI() {
@@ -356,7 +368,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			if strings.Contains(store, "require-sigs=") {
 				s.NoSigCheck = "FLAKE_GATE_STORE sets require-sigs"
 			}
-			return s, ok
+			return s, err == nil
 		},
 		Elsewhere: opts.CI || inCI(), BuiltEarlier: builtEarlier,
 		Baseline: baseline.Load(baselineText), Policy: pol,

@@ -45,7 +45,9 @@ func newOutage(t *testing.T, downFor int64, schema string) outage {
 		}
 	}
 	const drv = "00000000000000000000000000000000-some-pkg-1.0"
+	t.Setenv("STUB_CACHE", cache.URL)
 	stub := `#!/bin/sh
+` + saysConfig + `
 case "$1" in
 build)
 	echo plan >>"` + log + `"
@@ -138,7 +140,7 @@ func TestPatience_DoesNotWaitForAPassword(t *testing.T) {
 func TestPatience_LookingAgainIsWaitingToo(t *testing.T) {
 	const drv = "00000000000000000000000000000000-some-pkg-1.0"
 	dir := t.TempDir()
-	stub := "#!/bin/sh\ncase $1 in build) sleep 0.1; printf 'this derivation will be built:\n  /nix/store/" + drv + ".drv\n' >&2 ;; derivation) echo '{\"version\":4,\"derivations\":{\"" + drv + ".drv\":{\"system\":\"x86_64-linux\",\"outputs\":{\"out\":{\"path\":\"" + drv + "\"}}}}}' ;; *) exit 1 ;; esac\necho x >>'" + dir + "/log'\n"
+	stub := "#!/bin/sh\n" + saysConfig + "case $1 in build) sleep 0.1; printf 'this derivation will be built:\n  /nix/store/" + drv + ".drv\n' >&2 ;; derivation) echo '{\"version\":4,\"derivations\":{\"" + drv + ".drv\":{\"system\":\"x86_64-linux\",\"outputs\":{\"out\":{\"path\":\"" + drv + "\"}}}}}' ;; *) exit 1 ;; esac\necho x >>'" + dir + "/log'\n"
 	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}

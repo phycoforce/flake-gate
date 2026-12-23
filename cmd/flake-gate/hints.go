@@ -15,13 +15,17 @@ var version string
 // checkCommand is how to run check again the way this run was started, for the
 // hints. A policy that is built in belongs to the flake's own package.
 func checkCommand(policyFlag, repo string) string {
-	command := "flake-gate"
+	command, start := "flake-gate", ""
 	builtIn := policyFlag == "" && strings.HasPrefix(os.Getenv("FLAKE_GATE_POLICY"), "/nix/store/")
 	switch found, err := exec.LookPath("flake-gate"); {
 	case builtIn && !(err == nil && sameDir(found, os.Args[0])): // the one on PATH has no policy, or another
 		flake := "."
 		if abs, err := realPath(repo); err == nil && repo != "." {
-			flake = abs // a bare name would be looked up in the registry
+			if plainPath.MatchString(abs) {
+				flake = abs // a bare name would be looked up in the registry
+			} else {
+				start, repo = goTo(abs), "."
+			}
 		}
 		command = "nix run " + quote(flake+"#flake-gate") + " --"
 	case err != nil && version != "":
@@ -34,7 +38,7 @@ func checkCommand(policyFlag, repo string) string {
 	if repo != "." {
 		command += " --repo " + quote(repo)
 	}
-	return command
+	return start + command
 }
 
 // goTo starts a command that has to run in dir.
@@ -82,6 +86,10 @@ func sameDir(found, self string) bool {
 	real, err := filepath.EvalSymlinks(found)
 	return err == nil && filepath.Dir(real) == filepath.Dir(self)
 }
+
+// plainPath is a directory that every version takes in an address. A "?" starts
+// options, a "^" outputs, and Lix does not even take a space.
+var plainPath = regexp.MustCompile(`^[a-zA-Z0-9_./+=,-]+$`)
 
 var plainWord = regexp.MustCompile(`^[a-zA-Z0-9_./:=@%+,#-]+$`)
 

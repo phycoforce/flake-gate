@@ -28,6 +28,7 @@ import (
 // moved input, plus whatever $STUB_PLAN says.
 const stubNix = `#!/bin/sh
 echo "$PWD|$*" >>"$STUB_LOG"
+` + saysConfig + `
 case "$1 $2" in
 "flake update")
 	shift 2
@@ -54,6 +55,7 @@ case "$1 $2" in
 	;;
 build*)
 	case "$*" in *--no-link*) exit "${STUB_BUILD_RC:-0}" ;; esac
+	[ ! -e outage.nix ] || { echo "error: unable to download 'https://h/x': HTTP error 502" >&2; exit 1; }
 	[ -z "$STUB_PLAN" ] || { echo "$STUB_PLAN" >&2; exit 1; }
 	if [ -n "$STUB_BLIP" ] && ! [ -e "$STUB_BLIP" ]; then # down for the first plan only
 		touch "$STUB_BLIP"
@@ -61,6 +63,13 @@ build*)
 		exit 1
 	fi
 	moved=$(sed -n '/"rev":"new"/s/.*"\([abc]\)-node".*/\1/p' flake.lock)
+	# With this input at "new", the flake imports from a package that needs too
+	# much memory. "current" is the lock everything starts from.
+	[ ! -e killed.nix ] || STUB_KILLED=" "
+	case " ${moved:-current} " in *"${STUB_KILLED:-none}"*)
+		[ "$STUB_KILLED_ONCE" = no ] || { [ -e "$STUB_LOG.killed" ] && STUB_KILLED=; touch "$STUB_LOG.killed"; }
+		[ -z "$STUB_KILLED" ] || { echo "error: builder for '/nix/store/0000000000000000000000000000000k-pkg-k-1.0.drv' failed due to signal 9 (Killed)" >&2; exit 1; } ;;
+	esac
 	# With this input at "new", or this file, the flake imports from package d.
 	d=/nix/store/0000000000000000000000000000000d-pkg-d-1.0.drv
 	case "$*" in *-vvv*) echo "instantiated 'pkg-d-1.0' -> '$d'" >&2 ;; esac # imported or not
@@ -116,6 +125,7 @@ func newRig(t *testing.T, unserved ...string) *updateRig {
 		cachetest.Answer(w, req, func(hash string) bool { return !slices.Contains(unserved, strings.TrimLeft(hash, "0")) })
 	}))
 	t.Cleanup(cache.Close)
+	t.Setenv("STUB_CACHE", cache.URL)
 	r.pol = policy.Policy{
 		Toplevel: ".#x", Substituters: []string{cache.URL}, Hydra: policy.HydraConfig{URL: "http://127.0.0.1:1"},
 		Commands: policy.Commands{HydraCheck: "task hydra-check"},
@@ -175,6 +185,154 @@ func TestExecuteUpdate_KeepsGoodInputsAndHoldsTheBrokenOne(t *testing.T) {
 		if dir, _, _ := strings.Cut(call, "|"); dir == r.repo {
 			t.Errorf("nix ran in the real repository: %s", call)
 		}
+	}
+}
+
+// Only the input that needs the package is held, unless the current lock needs
+// it as well. Killed once, by accident, it passes at the second try.
+func TestExecuteUpdate_AKilledBuildOfAnImport(t *testing.T) {
+	const reason = "held: b (the build of pkg-k was killed, and nix needs it to evaluate - maybe for lack of memory; tried again next time)\n"
+	for _, c := range []struct {
+		killed, once, inputs string
+		code                 int
+		lock, says           string
+	}{
+		{"b", "no", "a b c", 0, "new old new", reason},
+		{"b", "no", "b", 0, "old old old", reason},
+		{"b", "yes", "a b c", 0, "new new new", "kept: b -> new\n"},
+		{"b", "yes", "b", 0, "old new old", "kept: b -> new\n"},
+		{"", "no", "a b c", 2, "old old old", ""},
+	} {
+		r := newRig(t)
+		t.Setenv("STUB_KILLED", c.killed)
+		if c.killed == "" { // whatever the lock is
+			t.Setenv("STUB_KILLED", " ")
+		}
+		t.Setenv("STUB_KILLED_ONCE", c.once)
+		if code, err := r.run(t, updateArgs{CI: true, Wait: time.Hour, Inputs: strings.Fields(c.inputs)}); code != c.code || err != nil || r.state(t) != c.lock {
+			t.Errorf("%+v: code %d, err %v, lock %s", c, code, err, r.state(t))
+		}
+		if got := slurp(filepath.Join(r.out, "commit-message.txt")); !strings.Contains(got, c.says) || (got == "") != (c.code == 2) {
+			t.Errorf("%+v: commit message\n%s", c, got)
+		}
+	}
+}
+
+// fetching makes "nix flake update" do something else first.
+func (r *updateRig) fetching(t *testing.T, script string) {
+	t.Helper()
+	nix := filepath.Join(filepath.Dir(r.log), "nix")
+	if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\"flake update\")\n", "\"flake update\")\n"+script+"\n", 1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Nix runs out of memory while it fetches one input, which is not to blame. If
+// nix breaks down instead, the new version of that input is.
+func TestExecuteUpdate_AKilledFetchBlamesNoInput(t *testing.T) {
+	for signal, c := range map[string]struct {
+		code       int
+		lock, says string
+	}{
+		"KILL": {2, "old old old", "nix was stopped while re-resolving a. No input was blamed or committed; re-run it. If that does not help, there may not be enough memory."},
+		"ABRT": {0, "old old new", "| a | held | could not be fetched |"},
+		"SEGV": {0, "old old new", "| a | held | could not be fetched |"},
+	} {
+		r := newRig(t, "b")
+		r.fetching(t, `[ "$3 $4" != "a --log-format" ] || kill -`+signal+` $$`)
+		if code, err := r.run(t, updateArgs{CI: true}); code != c.code || err != nil || r.state(t) != c.lock {
+			t.Errorf("%s: code %d, err %v, lock %s", signal, code, err, r.state(t))
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.says) {
+			t.Errorf("%s: summary:\n%s", signal, got)
+		}
+	}
+}
+
+// The current lock imports from a package that needs too much memory, and one
+// input is gone. The new versions of the others may do without that package.
+func TestExecuteUpdate_AKilledBuildDoesNotStopTheOthers(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("STUB_KILLED", "current")
+	t.Setenv("STUB_KILLED_ONCE", "no")
+	r.fetching(t, `case "$*" in *" a "*) echo "error: 404" >&2; exit 1 ;; esac`)
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "old new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+// What the first check wrote needs a compile, and the second one fails as well.
+// The compile is what a reader has to know about.
+func TestExecuteUpdate_AFailedCheckAfterAViolation(t *testing.T) {
+	r := newRig(t, "z")
+	nix := filepath.Join(filepath.Dir(r.log), "nix")
+	stub := strings.Replace(slurp(nix), `[ -n "$moved" ] || exit 0`, `[ ! -e packages.nix ] || moved=$(cat packages.nix); [ -n "$moved" ] || exit 0`, 1)
+	if err := os.WriteFile(nix, []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const forB = `grep -q '"b-node".*new' flake.lock`
+	r.pol.Update.Checks = []policy.Check{{Name: "one", Run: "! " + forB + " || echo z >packages.nix"}, {Name: "two", Run: "! " + forB}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "new old new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "commit-message.txt")); !strings.Contains(got, "held: b (unserved: pkg-z") {
+		t.Errorf("commit message:\n%s", got)
+	}
+}
+
+// The first check writes half of something, which cannot be judged. The second
+// one completes it, but not for b. That holds b, and stops nothing.
+func TestExecuteUpdate_AFailedCheckAfterAnOutage(t *testing.T) {
+	r := newRig(t)
+	r.pol.Update.Checks = []policy.Check{{Name: "one", Run: "echo >outage.nix"}, {Name: "two", Run: `rm outage.nix; ! grep -q '"b-node".*new' flake.lock`}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "new old new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "commit-message.txt")); !strings.Contains(got, "held: b (two failed)\n") {
+		t.Errorf("commit message:\n%s", got)
+	}
+}
+
+// Not a build this time, but nix itself, in any of its calls.
+func TestExecuteUpdate_AKilledNixMayLackMemory(t *testing.T) {
+	for _, call := range []string{"build*)", `"derivation show")`} {
+		r := newRig(t)
+		nix := filepath.Join(filepath.Dir(r.log), "nix")
+		if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\n"+call+"\n", "\n"+call+"\nkill -KILL $$\n", 1)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
+			t.Errorf("%s: code %d, err %v, lock %s", call, code, err, r.state(t))
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "nix was stopped (signal: killed). No input was blamed or committed; re-run it. If that does not help, there may not be enough memory.\n") {
+			t.Errorf("%s: summary:\n%s", call, got)
+		}
+	}
+}
+
+// Killed with all of them, and then each on its own fails for its own reason.
+func TestExecuteUpdate_SaysWhyNothingCanBeFetched(t *testing.T) {
+	r := newRig(t)
+	r.fetching(t, `case "$*" in *" a b "*) kill -KILL $$ ;; esac; echo "error: https://me:secret@h/x does not exist" >&2; exit 1`)
+	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil {
+		t.Errorf("code %d, err %v", code, err)
+	}
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "no input could be fetched (exit status 1, error: https://me:xxxxx@h/x does not exist)") {
+		t.Errorf("summary:\n%s", got)
+	}
+}
+
+// The first check writes a file that nix cannot evaluate for lack of memory, and
+// so the second one fails. That is no reason to blame a lock.
+func TestExecuteUpdate_AFailedCheckAfterAKilledBuild(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("STUB_KILLED_ONCE", "no")
+	r.pol.Update.Checks = []policy.Check{{Name: "codegen", Run: "echo >killed.nix"}, {Name: "evaluate", Run: "false"}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "pkg-k-1.0.drv was killed, and nix needs it to evaluate. No input was blamed or committed; re-run it. If that does not help, there may not be enough memory.\n") {
+		t.Errorf("summary:\n%s", got)
 	}
 }
 

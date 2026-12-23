@@ -75,17 +75,20 @@ func HoldReason(res gate.Result, pol policy.Policy) string {
 
 // Explain is the one-line form of a run that could not be judged.
 func (j Judgement) Explain() string {
-	why, advice := j.Reason, "re-run once it recovers"
+	why, advice := j.Reason, "re-run once it recovers."
 	if why == "" {
 		why = "the gate could not judge"
 	}
 	if len(j.Down) > 0 {
 		why += " (down: " + strings.Join(j.Down, ", ") + ")"
 	}
-	if j.Permanent {
-		advice = "re-running will not help, see the run log"
+	switch {
+	case j.Permanent:
+		advice = "re-running will not help, see the run log."
+	case j.Killed:
+		advice = gate.MaybeNoMemory
 	}
-	return why + ". No input was blamed or committed; " + advice + "."
+	return why + ". No input was blamed or committed; " + advice
 }
 
 // CannotJudgeSummary is the markdown job summary for such a run.

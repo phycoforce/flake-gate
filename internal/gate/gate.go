@@ -70,6 +70,7 @@ type Result struct {
 	Eval        *nixplan.EvalCause // set only when evaluation itself failed
 	Permanent   bool               // a cannot-judge that no re-run will clear
 	Refused     string             // set if the reason is packages signed with a key nix does not trust
+	Killed      string             // set if the reason is a package that was killed while evaluation built it
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
 	Violations  []ViolationRow
@@ -101,7 +102,8 @@ type Input struct {
 	// plan passed the cheap guards (the max-builds cap must fail fast offline).
 	LoadDerivations func(drvs []string) ([][]byte, error)
 	// NixConfig returns what decides which caches and keys nix goes by. ok is
-	// false, and the checks that need it are skipped, when nix does not say.
+	// false when nix does not say. The checks that need it are skipped then, so
+	// the caller must not go by the verdict.
 	NixConfig func() (nixconf.Sources, bool)
 	// Elsewhere: the system is for another machine, so the caches nix uses on
 	// this one say little about it.
@@ -141,6 +143,11 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 				return cannotEverJudge(net.Reason, fix, health)
 			}
 			return cannotJudge(net.Reason, nil, health)
+		}
+		if net.Killed != "" {
+			res := appendCannotJudge(Result{Stderr: splitLines(in.PlanText)}, net.Reason, nil, health, MaybeNoMemory)
+			res.Killed = pathNames([]string{net.Killed})
+			return res
 		}
 		if net.CannotJudge {
 			return cannotJudge(net.Reason, net.Evidence, health)
@@ -217,7 +224,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	})
 	if len(buildDrvs) > maxBuilds || bootstrap {
 		if len(unused) > 0 {
-			return ignoredSubstituters(fmt.Sprintf("%d derivations to build", len(buildDrvs)), unused, health)
+			return ignoredSubstituters(fmt.Sprintf("%d derivations to build", len(buildDrvs)), unused, sources, health)
 		}
 		if !outage.any {
 			outage.advice = "check that nix uses these caches. If you expect that many builds, raise maxBuilds in the policy."
@@ -372,11 +379,19 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		names, subs := few(policy.SortedPnames(unusable)), shown(policy.SortedPnames(unusableSubs))
 		switch {
 		case len(unused) > 0:
-			return ignoredSubstituters(fmt.Sprintf("%d build(s) a cache serves would still compile locally", len(unusable)), unused, health)
+			return ignoredSubstituters(fmt.Sprintf("%d build(s) a cache serves would still compile locally", len(unusable)), unused, sources, health)
 		case !in.Elsewhere:
+			advice := "add those substituters and their public keys to " + nixConfOf(sources) + ": a cache in the policy is only asked, nix does not learn of it."
+			switch {
+			case sources.Untrusted && !sources.Allows(unusableSubs): // needed in any case
+			case config.FlakesSubstituters:
+				advice = "add those substituters to substituters in the flake's nixConfig, or set only extra-substituters there: substituters replaces every other list."
+			case sources.Untrusted:
+				advice = "add those substituters to extra-substituters in this user's nix.conf, spelled as in /etc/nix/nix.conf: the nix daemon allows them, but was not asked for them."
+			}
 			return cannotEverJudge(
 				fmt.Sprintf("nix does not use %s on this machine, and would compile what only comes from there: %s", strings.Join(subs, ", "), names),
-				"add those substituters and their public keys to nix.conf: a cache in the policy is only asked, nix does not learn of it. If this judges for another machine, set CI=1.", health)
+				advice+" If this judges for another machine, set CI=1.", health)
 		}
 		stderrLines = append(stderrLines, fmt.Sprintf("-- flake-gate: nix does not use %s on this machine. Counted as cached because the policy lists it: %s", strings.Join(subs, ", "), names))
 	}
@@ -406,7 +421,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		}
 		fetched := probeClient.CheckFetched(ctx, slices.Concat(plan.FetchPaths(), built), config.Substituters, config.Keys)
 		if len(fetched.Refused) > 0 {
-			return judgeRefused(fetched.Refused, health)
+			return judgeRefused(fetched.Refused, sources, config.FlakesKeys, health)
 		}
 		missing := slices.DeleteFunc(fetched.Unconfirmed, func(p string) bool { return slices.Contains(built, p) })
 		if len(missing) > 0 {
@@ -594,6 +609,10 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 // UnreadableNix is the advice when no re-run can help.
 const UnreadableNix = "this gate cannot read this nix's output - update flake-gate, or run it with an older nix."
 
+// MaybeNoMemory is the advice when something was killed, here or on a machine
+// that builds for this one.
+const MaybeNoMemory = "re-run it. If that does not help, there may not be enough memory."
+
 // outage is what the caches that gave no answer mean for the verdict.
 type outage struct {
 	any    bool
@@ -682,14 +701,18 @@ func cannotEverJudge(reason, advice string, health []probe.Health) Result {
 
 // ignoredSubstituters is the verdict when the policy counts on caches nix will
 // not use: probing them says nothing about what a switch would fetch.
-func ignoredSubstituters(effect string, unused []string, health []probe.Health) Result {
+func ignoredSubstituters(effect string, unused []string, sources nixconf.Sources, health []probe.Health) Result {
+	advice := "add those substituters and their public keys to " + nixConfOf(sources) + "."
+	if !sources.Untrusted || sources.Allows(unused) {
+		advice = "set acceptFlakeConfig in the policy to trust this flake's nixConfig, or " + advice
+	}
 	return cannotEverJudge(
 		fmt.Sprintf("nix will not use %s (not in nix.conf, and this flake's nixConfig is not trusted) - %s", strings.Join(shown(unused), ", "), effect),
-		"set acceptFlakeConfig in the policy to trust this flake's nixConfig, or add those substituters and their public keys to nix.conf.", health)
+		advice, health)
 }
 
 // judgeRefused is the verdict on packages nix plans to fetch and will refuse.
-func judgeRefused(refused []probe.Refused, health []probe.Health) Result {
+func judgeRefused(refused []probe.Refused, sources nixconf.Sources, flakesKeys bool, health []probe.Health) Result {
 	var from []string
 	unsure := true
 	for _, r := range refused {
@@ -701,10 +724,25 @@ func judgeRefused(refused []probe.Refused, health []probe.Health) Result {
 	if unsure {
 		return cannotJudge(reason+". Another cache did not answer", nil, health)
 	}
-	res := cannotEverJudge(reason, "add the cache's public key to trusted-public-keys in nix.conf, or to the flake's nixConfig and set acceptFlakeConfig. "+
+	where := nixConfOf(sources) + ", or to the flake's nixConfig and set acceptFlakeConfig"
+	switch {
+	case sources.Untrusted:
+		where = nixConfOf(sources)
+	case flakesKeys:
+		where = "the flake's nixConfig, or set only extra-trusted-public-keys there: trusted-public-keys replaces every other list"
+	}
+	res := cannotEverJudge(reason, "add the cache's public key to trusted-public-keys in "+where+". "+
 		"If a key of that name is there already, the cache has changed it: ask its owner, then replace the old one, because nix only uses the first of a name.", health)
 	res.Refused = refusedNames(refused)
 	return res
+}
+
+// nixConfOf names the nix.conf that counts for this user.
+func nixConfOf(s nixconf.Sources) string {
+	if s.Untrusted {
+		return "/etc/nix/nix.conf (the nix daemon ignores this user's own)"
+	}
+	return "nix.conf"
 }
 
 func refusedNames(refused []probe.Refused) string {

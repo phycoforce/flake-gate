@@ -83,6 +83,7 @@ func TestExecuteGate_PolicyReachesNixAndHydra(t *testing.T) {
 	argv := filepath.Join(dir, "argv")
 	stub := `#!/bin/sh
 echo "$@" >>"` + argv + `"
+` + saysConfig + `
 case "$1" in
 build) printf 'this derivation will be built:\n  /nix/store/` + drv + `.drv\n' >&2 ;;
 *) echo '{"version":4,"derivations":{"` + drv + `.drv":{"system":"x86_64-linux","outputs":{"out":{"path":"` + drv + `"}}}}}' ;;

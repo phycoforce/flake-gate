@@ -203,6 +203,14 @@ func TestRun_DaemonCrashIsCannotJudge(t *testing.T) {
 	}
 }
 
+func TestRun_AKilledBuildIsCannotJudge(t *testing.T) {
+	in := Input{PlanText: "error: builder for '/nix/store/n74d4i153bzfbsix6n771vgb1y8k82gn-test-slow-1.0.drv' failed due to signal 9 (Killed)\n", NixRC: 1, Policy: testPolicy(t, nil, 2000, 25)}
+	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), in)
+	if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent || res.Killed != "test-slow" || res.Eval != nil || res.Stderr[0]+"\n" != in.PlanText || last != "   nothing was judged; "+MaybeNoMemory {
+		t.Errorf("got %+v", res)
+	}
+}
+
 func TestRun_GenericEvalFailureIsViolation(t *testing.T) {
 	plan := "error: attribute 'doesNotExist' missing\n"
 	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 1, Policy: testPolicy(t, nil, 2000, 25)})
@@ -711,14 +719,21 @@ func TestRun_WhoUsesTheCache(t *testing.T) {
 		want      Verdict
 		says      string
 	}{
-		"nix.conf has it, with options":     {config: nixconf.Sources{Client: nixconf.Settings{"substituters": {cache.URL + "/?priority=3"}}}, want: Pass},
-		"the flake asks for it, and may":    {config: nixconf.Sources{Flake: asks}, want: Pass},
-		"the flake asks for it, unheard":    {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks}, want: CannotJudge, says: "set acceptFlakeConfig"},
-		"the daemon does not trust us":      {config: nixconf.Sources{Flake: asks, Untrusted: true}, want: CannotJudge, says: "nix does not use"},
-		"allowed, but nobody asks for it":   {config: nixconf.Sources{Client: nixconf.Settings{"trusted-substituters": {cache.URL}}}, want: CannotJudge, says: "nix does not use"},
-		"the system is for another machine": {elsewhere: true, want: Pass, says: "-- flake-gate: nix does not use " + cache.URL + " on this machine. Counted as cached because the policy lists it: served-pkg"},
-		"nix does not say what it uses":     {unknown: true, want: Pass},
-		"the toplevel is another flake":     {config: nixconf.Sources{FlakeUnknown: true}, want: Pass},
+		"nix.conf has it, with options":             {config: nixconf.Sources{Client: nixconf.Settings{"substituters": {cache.URL + "/?priority=3"}}}, want: Pass},
+		"the flake asks for it, and may":            {config: nixconf.Sources{Flake: asks}, want: Pass},
+		"the flake asks for it, unheard":            {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks}, want: CannotJudge, says: "set acceptFlakeConfig"},
+		"the daemon does not trust us":              {config: nixconf.Sources{Flake: asks, Untrusted: true}, want: CannotJudge, says: "add those substituters and their public keys to /etc/nix/nix.conf (the nix daemon ignores this user's own): "},
+		"the flake only adds another":               {config: nixconf.Sources{Flake: nixconf.Settings{"extra-substituters": {"https://a"}}}, want: CannotJudge, says: "nothing was judged; add those substituters and their public keys to nix.conf: "},
+		"the flake has a list of its own":           {config: nixconf.Sources{Client: nixconf.Settings{"substituters": {cache.URL}}, Flake: nixconf.Settings{"substituters": {"https://a"}, "extra-substituters": {cache.URL}}}, want: CannotJudge, says: "nothing was judged; add those substituters to substituters in the flake's nixConfig, or set only extra-substituters there"},
+		"the same, and the daemon would":            {config: nixconf.Sources{Untrusted: true, Daemon: nixconf.Settings{"substituters": {cache.URL}}, Flake: nixconf.Settings{"substituters": {"https://a"}}}, want: CannotJudge, says: "nothing was judged; add those substituters to substituters in the flake's nixConfig"},
+		"the same, and the daemon would not":        {config: nixconf.Sources{Untrusted: true, Flake: nixconf.Settings{"substituters": {"https://a"}}}, want: CannotJudge, says: "nothing was judged; add those substituters and their public keys to /etc/nix/nix.conf"},
+		"the daemon would, if we asked":             {config: nixconf.Sources{Untrusted: true, Daemon: nixconf.Settings{"trusted-substituters": {cache.URL + "/"}}}, want: CannotJudge, says: "add those substituters to extra-substituters in this user's nix.conf, spelled as in /etc/nix/nix.conf"},
+		"unheard, and the daemon does not trust us": {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks, Untrusted: true}, want: CannotJudge, says: "nothing was judged; add those substituters and their public keys to /etc/nix/nix.conf (the nix daemon ignores this user's own)."},
+		"unheard, but the daemon would":             {warning: refusalWarnings[0], config: nixconf.Sources{Flake: asks, Untrusted: true, Daemon: nixconf.Settings{"trusted-substituters": {cache.URL}}}, want: CannotJudge, says: "nothing was judged; set acceptFlakeConfig in the policy"},
+		"allowed, but nobody asks for it":           {config: nixconf.Sources{Client: nixconf.Settings{"trusted-substituters": {cache.URL}}}, want: CannotJudge, says: "nix does not use"},
+		"the system is for another machine":         {elsewhere: true, want: Pass, says: "-- flake-gate: nix does not use " + cache.URL + " on this machine. Counted as cached because the policy lists it: served-pkg"},
+		"nix does not say what it uses":             {unknown: true, want: Pass},
+		"the toplevel is another flake":             {config: nixconf.Sources{FlakeUnknown: true}, want: Pass},
 	} {
 		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
 			PlanText: c.warning + plan, DerivationShowDocs: docs, Policy: testPolicy(t, []string{cache.URL}, 2000, 25), Elsewhere: c.elsewhere,
@@ -752,6 +767,8 @@ func TestRun_WhatIsWrongWithTheFetchList(t *testing.T) {
 		"the cache dropped it":                           {config: uses(empty), want: Pass, says: "-- flake-gate: could not confirm 1 path(s) nix plans to fetch"},
 		"the daemon ignores us":                          {config: with(uses(has), func(s *nixconf.Sources) { s.Untrusted, s.Daemon = true, nixconf.Settings{"substituters": {empty}} }), want: CannotJudge, permanent: true, says: "the nix daemon does not let this user add caches", policy: has},
 		"the daemon ignores us, but it may be somewhere": {config: with(uses(has), func(s *nixconf.Sources) { s.Untrusted, s.Daemon = true, nixconf.Settings{"substituters": {empty}} }), want: Pass, says: "could not confirm 1 path(s)"},
+		"the flake has keys of its own":                  {config: with(uses(has), func(s *nixconf.Sources) { s.Flake = nixconf.Settings{"trusted-public-keys": {"k:x"}} }), want: CannotJudge, permanent: true, says: "add the cache's public key to trusted-public-keys in the flake's nixConfig, or set only extra-trusted-public-keys there: trusted-public-keys replaces every other list. If a key"},
+		"the daemon ignores our key":                     {config: with(uses(has), func(s *nixconf.Sources) { s.Untrusted, s.Daemon = true, nixconf.Settings{"substituters": {has}} }), want: CannotJudge, permanent: true, says: "add the cache's public key to trusted-public-keys in /etc/nix/nix.conf (the nix daemon ignores this user's own). If a key"},
 		"a cache does not answer":                        {config: uses("http://127.0.0.1:1"), want: Pass, says: "could not confirm 1 path(s)"},
 		"refused, and another is down":                   {config: uses(has, "http://127.0.0.1:1"), want: CannotJudge, says: "Another cache did not answer"},
 		"a cache not on the web":                         {config: uses("s3://x"), want: Pass, says: "could not confirm 1 path(s)"},

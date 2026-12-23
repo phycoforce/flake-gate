@@ -49,7 +49,8 @@ func TestExecuteGate_WhichCachesCount(t *testing.T) {
 		"nobody has to sign":                    {plan: toFetch, config: conf("false", cache.URL), want: gate.Pass},
 		"the toplevel is another flake":         {plan: toFetch, config: conf("true", cache.URL), toplevel: "github:me/flake#x", want: gate.Pass},
 		"--cold, through a daemon that refuses": {plan: toFetch, config: conf("true", "https://a"), flake: asks, store: `{"trusted":false}`, opts: executeOptions{Cold: true}, want: gate.CannotJudge, says: "the nix daemon does not let this user add caches"},
-		"nix does not say":                      {plan: toBuild + toFetch, want: gate.Pass},
+		"nix does not say":                      {plan: toBuild + toFetch, want: gate.CannotJudge, says: "cannot tell which caches nix uses"},
+		"nix does not say, in CI":               {plan: toBuild + toFetch, ci: "true", opts: executeOptions{CI: true}, want: gate.CannotJudge, says: "cannot tell which caches nix uses"},
 	} {
 		dir := t.TempDir()
 		for file, data := range map[string]string{
@@ -85,6 +86,41 @@ esac
 	}
 }
 
+// The daemon of this machine ignores what an untrusted user asks for after --. A
+// store of one's own does not go through it, but a switch does.
+func TestNixConfig_WhenArgumentsCount(t *testing.T) {
+	dir := t.TempDir()
+	stub := `#!/bin/sh
+case "$1 $*" in
+"store "*) echo '{"trusted":false}' ;;
+"config "*k-1:x*) echo '{"substituters":{"value":[]},"require-sigs":{"value":true},"trusted-public-keys":{"value":["k-1:x"]}}' ;;
+*) echo '{"substituters":{"value":[]},"require-sigs":{"value":true}}' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	key := []string{"--option", "extra-trusted-public-keys", "k-1:x"}
+	for name, c := range map[string]struct {
+		ci   string
+		opts executeOptions
+		want bool
+	}{
+		"this machine":       {"", executeOptions{ExtraArgs: key}, false},
+		"CI":                 {"1", executeOptions{ExtraArgs: key}, true},
+		"update --ci":        {"", executeOptions{ExtraArgs: key, CI: true}, true},
+		"a store of its own": {"", executeOptions{ExtraArgs: append([]string{"--store", "/s"}, key...)}, false},
+	} {
+		t.Setenv("CI", c.ci)
+		c.opts.Repo = dir
+		s, err := nixConfig(context.Background(), c.opts)
+		if got := len(s.Effective("").Keys) == 1; err != nil || got != c.want {
+			t.Errorf("%s: the key counts: %v, %v", name, got, err)
+		}
+	}
+}
+
 // Every package is looked up, however few lookups the policy allows, unless
 // it allows none.
 func TestExecuteGate_WriteBaselineAsksAboutEverything(t *testing.T) {
@@ -112,7 +148,7 @@ func TestExecuteGate_WriteBaselineAsksAboutEverything(t *testing.T) {
 
 	for _, max := range []int{0, 1, 10} {
 		dir := t.TempDir()
-		stub := "#!/bin/sh\ncase $1 in build) printf '%s\\n' 'these 3 derivations will be built:' '" + strings.Join(plan, "' '") + "' >&2 ;; derivation) echo '{\"version\":4,\"derivations\":{" + strings.Join(drvs, ",") + "}}' ;; *) exit 1 ;; esac\n"
+		stub := "#!/bin/sh\n" + saysConfig + "case $1 in build) printf '%s\\n' 'these 3 derivations will be built:' '" + strings.Join(plan, "' '") + "' >&2 ;; derivation) echo '{\"version\":4,\"derivations\":{" + strings.Join(drvs, ",") + "}}' ;; *) exit 1 ;; esac\n"
 		if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +184,7 @@ func TestExecuteGate_WriteBaselineKeepsCachesOnlyNixCanAsk(t *testing.T) {
 	stub := `#!/bin/sh
 echo "$*" >>'` + dir + `/log'
 case "$1 $2" in
-"config show") echo '{"substituters":{"value":["https://public.example","s3://mine","s3://own"]}}' ;;
+"config show") echo '{"substituters":{"value":["https://public.example","s3://mine","s3://own"]},"require-sigs":{"value":true}}' ;;
 "eval "*) echo '{"extra-substituters":["s3://flake"]}' ;;
 "store info") echo '{}' ;;
 *) exit 1 ;;

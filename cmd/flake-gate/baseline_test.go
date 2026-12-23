@@ -99,7 +99,7 @@ func TestWriteBaselineFile_AFullDiskLeavesNoNewFile(t *testing.T) {
 }
 
 func TestCheck_SaysThatThereIsNothingToMeasure(t *testing.T) {
-	p := newProgram(t, `[ "$1" = build ] || exit 1`, missing(t, ""), "check", "--write-baseline", "--wait", "1h")
+	p := newProgram(t, `[ "$1" != build ] || exit 0`+saysConfig+`exit 1`, missing(t, ""), "check", "--write-baseline", "--wait", "1h")
 	p.Run()
 	if p.ProcessState.ExitCode() != 2 || p.wrote.Len() > 0 || !strings.Contains(p.said.String(), "no baseline was written, because everything is built on this machine\n   add --cold") || slurp(filepath.Join(p.dir, "flake-gate-baseline.txt")) != "" {
 		t.Errorf("ended with %v, said\n%s", p.ProcessState, &p.said)
