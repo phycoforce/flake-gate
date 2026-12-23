@@ -261,6 +261,25 @@ func TestExecuteUpdate_AKilledBuildDoesNotStopTheOthers(t *testing.T) {
 	}
 }
 
+// What the first check wrote needs a compile, and the second one fails as well.
+// The compile is what a reader has to know about.
+func TestExecuteUpdate_AFailedCheckAfterAViolation(t *testing.T) {
+	r := newRig(t, "z")
+	nix := filepath.Join(filepath.Dir(r.log), "nix")
+	stub := strings.Replace(slurp(nix), `[ -n "$moved" ] || exit 0`, `[ ! -e packages.nix ] || moved=$(cat packages.nix); [ -n "$moved" ] || exit 0`, 1)
+	if err := os.WriteFile(nix, []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const forB = `grep -q '"b-node".*new' flake.lock`
+	r.pol.Update.Checks = []policy.Check{{Name: "one", Run: "! " + forB + " || echo z >packages.nix"}, {Name: "two", Run: "! " + forB}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "new old new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "commit-message.txt")); !strings.Contains(got, "held: b (unserved: pkg-z") {
+		t.Errorf("commit message:\n%s", got)
+	}
+}
+
 // The first check writes half of something, which cannot be judged. The second
 // one completes it, but not for b. That holds b, and stops nothing.
 func TestExecuteUpdate_AFailedCheckAfterAnOutage(t *testing.T) {
