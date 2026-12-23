@@ -68,7 +68,7 @@ build*)
 	[ ! -e killed.nix ] || STUB_KILLED=" "
 	case " ${moved:-current} " in *"${STUB_KILLED:-none}"*)
 		[ "$STUB_KILLED_ONCE" = no ] || { [ -e "$STUB_LOG.killed" ] && STUB_KILLED=; touch "$STUB_LOG.killed"; }
-		[ -z "$STUB_KILLED" ] || { echo "error: builder for '/nix/store/0000000000000000000000000000000k-pkg-k-1.0.drv' failed due to signal 9 (Killed)" >&2; exit 1; } ;;
+		[ -z "$STUB_KILLED" ] || { echo "${STUB_KILLED_SAYS:-error: builder for '/nix/store/0000000000000000000000000000000k-pkg-k-1.0.drv' failed due to signal 9 (Killed)}" >&2; exit 1; } ;;
 	esac
 	# With this input at "new", or this file, the flake imports from package d.
 	d=/nix/store/0000000000000000000000000000000d-pkg-d-1.0.drv
@@ -218,12 +218,58 @@ func TestExecuteUpdate_AKilledBuildOfAnImport(t *testing.T) {
 	}
 }
 
+// A new version imports from a package, and this machine cannot build any. The
+// others can still be updated.
+func TestExecuteUpdate_NoNamespaces(t *testing.T) {
+	for needs, c := range map[string]struct {
+		code       int
+		lock, says string
+	}{
+		"b": {0, "new old new", "| b | held | nix has to build what it imports from, but is not allowed the namespaces it needs - see the run log |"},
+		" ": {2, "old old old", "but is not allowed the namespaces it needs. No input was blamed or committed; re-running will not help, see the run log."},
+	} {
+		r := newRig(t)
+		t.Setenv("STUB_KILLED", needs)
+		t.Setenv("STUB_KILLED_ONCE", "no")
+		t.Setenv("STUB_KILLED_SAYS", "error: this system does not support the kernel namespaces that are required for sandboxing")
+		start := time.Now()
+		if code, err := r.run(t, updateArgs{CI: true, Wait: 10 * time.Second}); code != c.code || err != nil || r.state(t) != c.lock || time.Since(start) > 9*time.Second {
+			t.Errorf("%q: code %d, err %v, lock %s, after %v", needs, code, err, r.state(t), time.Since(start))
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.says) {
+			t.Errorf("%q: summary:\n%s", needs, got)
+		}
+	}
+}
+
 // fetching makes "nix flake update" do something else first.
 func (r *updateRig) fetching(t *testing.T, script string) {
 	t.Helper()
 	nix := filepath.Join(filepath.Dir(r.log), "nix")
 	if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\"flake update\")\n", "\"flake update\")\n"+script+"\n", 1)), 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The current lock already needs such a build. That must not stop the others, whose
+// new versions may do without it, nor hide behind a check that fails after it.
+func TestExecuteUpdate_NoNamespacesForTheCurrentLock(t *testing.T) {
+	t.Setenv("STUB_KILLED_ONCE", "no")
+	t.Setenv("STUB_KILLED_SAYS", "error: this system does not support the kernel namespaces that are required for sandboxing")
+	r := newRig(t)
+	t.Setenv("STUB_KILLED", "current")
+	r.fetching(t, `case "$*" in *" a "*) echo "error: 404" >&2; exit 1 ;; esac`)
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "old new new" {
+		t.Errorf("one input is gone: code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	r = newRig(t)
+	t.Setenv("STUB_KILLED", "")
+	r.pol.Update.Checks = []policy.Check{{Name: "codegen", Run: "echo >killed.nix"}, {Name: "evaluate", Run: "false"}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
+		t.Errorf("a check adds the import: code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "but is not allowed the namespaces it needs. No input was blamed or committed; re-running will not help, see the run log.") {
+		t.Errorf("a check adds the import: summary:\n%s", got)
 	}
 }
 

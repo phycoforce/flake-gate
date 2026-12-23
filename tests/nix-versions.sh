@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs `flake-gate check` on tests/flake under several Nix and Lix versions,
 # and `flake-gate update` on a flake that imports from a package. Then a local
-# update has to keep the user's access tokens, and neither a stopped Nix nor a
-# killed build of an import is a verdict.
+# update has to keep the user's access tokens, and neither a stopped Nix, nor a
+# killed build of an import, nor a machine that does not allow one is a verdict.
 # Their plan and derivation formats differ; the answer must not.
 #
 # Usage: tests/nix-versions.sh <flake-gate binary>
@@ -99,6 +99,34 @@ EOF
 printf '#!/bin/sh\necho borrowed\n' >"$work/bin/gh"
 chmod +x "$work/bin/gh"
 
+# Imports from a package, and is fine.
+mkdir "$work/import"
+cat >"$work/import/flake.nix" <<'EOF'
+{
+  outputs = _:
+    let sh = name: script: derivation { inherit name; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" script ]; };
+    in { x = sh "nixos-system-test" "echo ${toString (import (sh "test-import-1.0" "echo 1 >$out"))} >$out"; };
+}
+EOF
+echo test-import >"$work/import/flake-gate-baseline.txt"
+
+# Runs a command on a machine with user namespaces ("allowed"), with some that
+# Nix cannot use, as on Ubuntu ("unusable"), or without any ("none").
+namespaces() {
+  local how="$1"
+  shift
+  case "$how" in
+  allowed) "$@" ;;
+  unusable)
+    unshare --user --map-root-user --mount sh -c 'mount --bind /dev/null /proc/version && exec unshare --user "$@"' sh \
+      --map-user="$(id -u)" --map-group="$(id -g)" "$@"
+    ;;
+  none)
+    unshare --user --map-current-user --keep-caps sh -c 'echo 0 >/proc/sys/user/max_user_namespaces && exec "$@"' sh "$@"
+    ;;
+  esac
+}
+
 failed=0
 for spec in "${versions[@]}"; do
   nix="$(nix build "$spec^out" --no-link --print-out-paths --max-jobs 0)"
@@ -172,5 +200,20 @@ for spec in "${versions[@]}"; do
     tail -n 20 "$work/log"
     failed=1
   fi
+
+  # Older versions would go on without a sandbox if they may.
+  for how in allowed unusable none; do
+    rc=0 want=2
+    [ "$how" != allowed ] || want=0
+    PATH="$nix/bin:$PATH" NIX_CONFIG="sandbox-fallback = true" namespaces "$how" \
+      "$gate" check --cold --repo "$work/import" --policy "$work/slow/policy.json" >"$work/log" 2>&1 || rc=$?
+    if [ "$rc" -eq "$want" ] && { [ "$rc" -eq 0 ] || grep -q "is not allowed the namespaces it needs" "$work/log"; }; then
+      echo "ok    $version, user namespaces: $how"
+    else
+      echo "FAIL  $version, user namespaces: $how (exit $rc)"
+      tail -n 20 "$work/log"
+      failed=1
+    fi
+  done
 done
 exit "$failed"

@@ -71,6 +71,7 @@ type Result struct {
 	Permanent   bool               // a cannot-judge that no re-run will clear
 	Refused     string             // set if the reason is packages signed with a key nix does not trust
 	Killed      string             // set if the reason is a package that was killed while evaluation built it
+	CannotBuild bool               // set if the reason is that nix may not build what evaluation needs
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
 	Violations  []ViolationRow
@@ -136,6 +137,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	// Probed once, before any verdict.
 	health := probeClient.CheckHealth(ctx, in.Policy.Substituters)
 
+	turnedAway := func(address string) string { return logins.fix(ctx, address, "nix-cache-info") }
 	net := nixplan.CheckDegradedNetwork(in.PlanText, in.NixRC)
 	if in.NixRC != 0 {
 		if net.NoPassword != "" {
@@ -143,6 +145,24 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 				return cannotEverJudge(net.Reason, fix, health)
 			}
 			return cannotJudge(net.Reason, nil, health)
+		}
+		if net.NoNamespaces {
+			// Maybe nix only has to build it because of an outage.
+			o := outageOf(net, health, turnedAway)
+			down := o.any && !o.lasts
+			advice := "allow user namespaces where nix builds. On Ubuntu: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+			switch {
+			case down:
+				advice = o.advice
+			case !in.Cold: // the daemon has them, except in a container
+				advice = "allow namespaces where nix builds, or set sandbox-fallback = true in the nix.conf there."
+			}
+			if in.Cold && !in.WriteBaseline { // a baseline needs the empty store
+				advice = "run this without --cold, or " + advice
+			}
+			res := appendCannotJudge(Result{Stderr: splitLines(in.PlanText)}, net.Reason, net.Evidence, health, advice)
+			res.Permanent, res.CannotBuild = !down, !down
+			return res
 		}
 		if net.Killed != "" {
 			res := appendCannotJudge(Result{Stderr: splitLines(in.PlanText)}, net.Reason, nil, health, MaybeNoMemory)
@@ -167,7 +187,6 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 	}
 	// An unreachable cache only matters if something is missing that it may
 	// have. Everything else in the plan was found without it.
-	turnedAway := func(address string) string { return logins.fix(ctx, address, "nix-cache-info") }
 	outage := outageOf(net, health, turnedAway)
 
 	plan := nixplan.Parse(in.PlanText)

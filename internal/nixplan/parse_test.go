@@ -311,3 +311,36 @@ func TestCheckDegradedNetwork_KilledBuild(t *testing.T) {
 		t.Errorf("an outage is worth waiting for: got %+v", r)
 	}
 }
+
+// What each version says when the machine does not let it build in a sandbox.
+func TestCheckDegradedNetwork_NoNamespaces(t *testing.T) {
+	const before = "error:\n       … while evaluating derivation 'x'\n\n       "
+	const refused = "this system does not support the kernel namespaces that are required for sandboxing"
+	for name, said := range map[string]string{
+		"nix":                       before + "error: " + refused + "; use '--no-sandbox' to disable sandboxing\n",
+		"nix 2.35, with a fallback": before + "error: " + refused + ", which is required for building in a diverted store\n",
+		"nix, none allowed":         before + "error: cannot perform a sandboxed build because user namespaces are not enabled; check /proc/sys/user/max_user_namespaces\n",
+		"lix":                       "warning: user namespaces do not work on this system: Operation not permitted\n" + before + "error: " + refused + "; use '--no-sandbox' to disable sandboxing. Pass --debug for diagnostics on what is broken.\n",
+		"lix 2.95, with a fallback": before + "error: Sandboxing is enabled due to using a diverted store, but this system does not support the kernel namespaces that are required. Pass --debug for diagnostics on what is broken.\n",
+		"lix, none allowed":         before + "error: cannot perform a sandboxed build because user namespaces are not available.\n       In this Lix's configuration, user namespaces are required due to either being non-root, or build-users-group being disabled without also enabling auto-allocate-uids\n",
+		"lix, one of several":       "error:\n       ● error: " + refused + "; use '--no-sandbox' to disable sandboxing.\n",
+		"nix goes on after it":      "error: " + refused + "; use '--no-sandbox' to disable sandboxing\nerror: 1 dependencies of derivation 'x' failed to build\n",
+		"on another machine":        before + "error: build of '/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-x.drv' on 'ssh-ng://h' failed: error: " + refused + "; use '--no-sandbox' to disable sandboxing\nerror: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || !r.NoNamespaces || r.Reason == "" {
+			t.Errorf("%s: got %+v", name, r)
+		}
+	}
+	for name, said := range map[string]string{
+		"in the log of a builder": before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       Last 2 log lines:\n       > error: " + refused + "\n       > error: cannot perform a sandboxed build because user namespaces are not enabled\n",
+		"in the flake":            "error:\n       at flake.nix:4:1:\n            4|   echo 'error: " + refused + "'\n             |   ^\n\n       error: broken\n",
+		"in a trace":              "trace: error: " + refused + "\nerror: broken\n",
+		"in a longer trace":       "trace: it says\n" + refused + "\nerror: broken\n",
+		"only a warning":          "warning: user namespaces do not work on this system: Operation not permitted\nerror: broken\n",
+		"about another thing":     "error: package 'x' says: " + refused + "\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.CannotJudge || r.NoNamespaces {
+			t.Errorf("%s: got %+v, though the flake is to blame", name, r)
+		}
+	}
+}
