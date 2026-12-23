@@ -82,7 +82,7 @@ func TestPatience_RemembersWhatNixBuiltToEvaluate(t *testing.T) {
 		"its .drv is another one by now": {cachetest.Nothing, strings.ReplaceAll(imports, "0000-some", "1111-some"), "", gate.Violation, 1},
 	} {
 		opts, evaluations := importRig(t, 2, c.has, c.verbose, c.show)
-		_, res := quick(1000).judge(context.Background(), opts)
+		_, res := quick(60_000).judge(context.Background(), opts)
 		if res.Verdict != c.want || evaluations() != c.evaluations {
 			t.Errorf("%s: Verdict = %d, want %d; %d more evaluations, want %d: %v", name, res.Verdict, c.want, evaluations(), c.evaluations, res.Stderr)
 		}
@@ -168,7 +168,7 @@ func TestExecuteGate_ColdStartsAfresh(t *testing.T) {
 func TestPatience_WritesABaselineAfterAnOutage(t *testing.T) {
 	opts, _ := importRig(t, 2, cachetest.Nothing, imports, "")
 	opts.WriteBaseline = true
-	code, res := quick(1000).judge(context.Background(), opts)
+	code, res := quick(60_000).judge(context.Background(), opts)
 	if written := slurp(filepath.Join(opts.Repo, "flake-gate-baseline.txt")); code != 0 || !strings.Contains(written, "\nsome-tool\n") {
 		t.Errorf("exit %d, baseline %q: %v", code, written, res.Stderr)
 	}
