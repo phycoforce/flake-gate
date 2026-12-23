@@ -382,7 +382,11 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			return ignoredSubstituters(fmt.Sprintf("%d build(s) a cache serves would still compile locally", len(unusable)), unused, sources, health)
 		case !in.Elsewhere:
 			advice := "add those substituters and their public keys to " + nixConfOf(sources) + ": a cache in the policy is only asked, nix does not learn of it."
-			if sources.Allows(unusableSubs) {
+			switch {
+			case sources.Untrusted && !sources.Allows(unusableSubs): // needed in any case
+			case config.FlakesSubstituters:
+				advice = "add those substituters to substituters in the flake's nixConfig, or set only extra-substituters there: substituters replaces every other list."
+			case sources.Untrusted:
 				advice = "add those substituters to extra-substituters in this user's nix.conf, spelled as in /etc/nix/nix.conf: the nix daemon allows them, but was not asked for them."
 			}
 			return cannotEverJudge(
@@ -417,7 +421,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		}
 		fetched := probeClient.CheckFetched(ctx, slices.Concat(plan.FetchPaths(), built), config.Substituters, config.Keys)
 		if len(fetched.Refused) > 0 {
-			return judgeRefused(fetched.Refused, sources, health)
+			return judgeRefused(fetched.Refused, sources, config.FlakesKeys, health)
 		}
 		missing := slices.DeleteFunc(fetched.Unconfirmed, func(p string) bool { return slices.Contains(built, p) })
 		if len(missing) > 0 {
@@ -708,7 +712,7 @@ func ignoredSubstituters(effect string, unused []string, sources nixconf.Sources
 }
 
 // judgeRefused is the verdict on packages nix plans to fetch and will refuse.
-func judgeRefused(refused []probe.Refused, sources nixconf.Sources, health []probe.Health) Result {
+func judgeRefused(refused []probe.Refused, sources nixconf.Sources, flakesKeys bool, health []probe.Health) Result {
 	var from []string
 	unsure := true
 	for _, r := range refused {
@@ -720,11 +724,14 @@ func judgeRefused(refused []probe.Refused, sources nixconf.Sources, health []pro
 	if unsure {
 		return cannotJudge(reason+". Another cache did not answer", nil, health)
 	}
-	or := ", or to the flake's nixConfig and set acceptFlakeConfig"
-	if sources.Untrusted {
-		or = ""
+	where := nixConfOf(sources) + ", or to the flake's nixConfig and set acceptFlakeConfig"
+	switch {
+	case sources.Untrusted:
+		where = nixConfOf(sources)
+	case flakesKeys:
+		where = "the flake's nixConfig, or set only extra-trusted-public-keys there: trusted-public-keys replaces every other list"
 	}
-	res := cannotEverJudge(reason, "add the cache's public key to trusted-public-keys in "+nixConfOf(sources)+or+". "+
+	res := cannotEverJudge(reason, "add the cache's public key to trusted-public-keys in "+where+". "+
 		"If a key of that name is there already, the cache has changed it: ask its owner, then replace the old one, because nix only uses the first of a name.", health)
 	res.Refused = refusedNames(refused)
 	return res

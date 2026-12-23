@@ -35,6 +35,8 @@ type Config struct {
 	Substituters []string
 	Keys         []string // one per name
 	CheckSigs    bool
+	// The flake's nixConfig sets these, which replaces what anybody else says.
+	FlakesSubstituters, FlakesKeys bool
 }
 
 const (
@@ -46,20 +48,22 @@ const (
 // Effective combines the sources. said is what nix printed while it planned:
 // it names every setting of the flake that it ignored.
 func (s Sources) Effective(said string) Config {
-	wants := func(name string) []string {
+	wants := func(name string) (list []string, flakes bool) {
 		accepted := func(n string) ([]string, bool) {
 			v, set := s.Flake[n]
 			return v, set && !strings.Contains(said, "ignoring untrusted flake configuration setting '"+n+"'")
 		}
 		if v, ok := accepted(name); ok {
-			return v // nix sets the one with extra- first, and this replaces it
+			return v, true // nix sets the one with extra- first, and this replaces it
 		}
 		if v, ok := accepted("extra-" + name); ok {
-			return slices.Concat(s.Client[name], v)
+			return slices.Concat(s.Client[name], v), false
 		}
-		return s.Client[name]
+		return s.Client[name], false
 	}
-	c := Config{Substituters: wants(substituters), Keys: wants(keys), CheckSigs: s.RequireSigs}
+	c := Config{CheckSigs: s.RequireSigs}
+	c.Substituters, c.FlakesSubstituters = wants(substituters)
+	c.Keys, c.FlakesKeys = wants(keys)
 	if s.Untrusted {
 		c.Keys = s.Daemon[keys]
 		// Nix tells the daemon twice, the first time without the flake's settings.

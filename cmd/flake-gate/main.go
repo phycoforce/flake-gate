@@ -180,9 +180,9 @@ type executeOptions struct {
 // retryPause is how long to wait before asking a server again.
 var retryPause = time.Second
 
-// nixConfig asks nix which caches and keys it goes by. A daemon that does not
-// trust this user ignores the arguments, but CI usually judges for a machine with
-// another one.
+// nixConfig asks nix which caches and keys it goes by. For a daemon that does not
+// trust this user, the arguments can only leave caches out, but CI usually judges
+// for a machine with another one.
 func nixConfig(ctx context.Context, opts executeOptions) (nixconf.Sources, error) {
 	return nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs, opts.CI || inCI())
 }
