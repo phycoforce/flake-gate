@@ -66,7 +66,7 @@ func TestConfigSources(t *testing.T) {
 		"untrusted":          {top, conf, flake, `{"trusted":false}`, false, nixconf.Sources{Client: client, Untrusted: true, Daemon: nixconf.Settings{"substituters": {"https://d"}}, Flake: asks}},
 	} {
 		stub(t, c.conf, daemon, c.flake, c.store)
-		if got, err := ConfigSources(context.Background(), c.dir, c.elsewhere, nil); err != nil || !reflect.DeepEqual(got, c.want) {
+		if got, err := ConfigSources(context.Background(), c.dir, c.elsewhere, nil, false); err != nil || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s:\ngot  %+v, %v\nwant %+v", name, got, err, c.want)
 		}
 	}
@@ -89,11 +89,11 @@ func TestConfigSources_NoAnswerIsAnError(t *testing.T) {
 		strings.Replace(good, "true", `"always"`, 1): true,
 	} {
 		stub(t, bad, good, "", `{"trusted":true}`)
-		if _, err := ConfigSources(context.Background(), top, false, nil); err == nil || errors.Is(err, ErrUnreadable) != unreadable {
+		if _, err := ConfigSources(context.Background(), top, false, nil, false); err == nil || errors.Is(err, ErrUnreadable) != unreadable {
 			t.Errorf("%q: err = %v", bad, err)
 		}
 		stub(t, good, bad, "", `{"trusted":false}`)
-		if _, err := ConfigSources(context.Background(), top, false, nil); err == nil || errors.Is(err, ErrUnreadable) != unreadable {
+		if _, err := ConfigSources(context.Background(), top, false, nil, false); err == nil || errors.Is(err, ErrUnreadable) != unreadable {
 			t.Errorf("from the daemon, %q: err = %v", bad, err)
 		}
 	}
@@ -105,20 +105,30 @@ func TestConfigSources_AsksWhatAnUntrustedUserGets(t *testing.T) {
 	dir := t.TempDir()
 	stub := `#!/bin/sh
 case "$1 $NIX_USER_CONF_FILES $*" in
-"store "*) echo '{"trusted":false}'; exit ;;
-"config /dev/null "*https://mine*) echo "error: the daemon was asked for them" >&2; exit 1 ;;
-"config /dev/null "*"--extra-experimental-features nix-command"*) echo '{"substituters":{"value":["https://daemon"]},"require-sigs":{"value":true}}' ;;
-"config /dev/null "*) echo "error: experimental Nix feature 'nix-command' is disabled" >&2; exit 1 ;;
-"config "*https://mine*) echo '{"substituters":{"value":["https://daemon","https://mine"]},"require-sigs":{"value":true}}' ;;
+*"--extra-experimental-features nix-command"*) ;;
+*) echo "error: experimental Nix feature 'nix-command' is disabled" >&2; exit 1 ;;
+esac
+case "$1 $*" in
+"store "*) echo '{"trusted":false}' ;;
+"config "*https://mine*) echo '{"substituters":{"value":["https://daemon","https://mine"]},"secret-key-files":{"value":["/gone"]},"require-sigs":{"value":true}}' ;;
+"config "*) echo '{"substituters":{"value":["https://daemon"]},"require-sigs":{"value":true}}' ;;
+"eval "*) echo '{"extra-trusted-public-keys":["f-1:F"]}' ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
-		t.Fatal(err)
+	for name, data := range map[string]string{"nix": stub, "flake.nix": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	s, err := ConfigSources(context.Background(), dir, true, []string{"--option", "extra-substituters", "https://mine"})
-	if got := s.Effective("").Substituters; err != nil || !slices.Equal(got, []string{"https://daemon"}) {
-		t.Errorf("got %v, %v", got, err)
+	for count, want := range map[bool][]string{false: {"https://daemon"}, true: {"https://daemon", "https://mine"}} {
+		s, err := ConfigSources(context.Background(), dir, false, []string{"--option", "extra-substituters", "https://mine"}, count)
+		if got := s.Effective("").Substituters; err != nil || !slices.Equal(got, want) || s.NoTrust != "" || s.FlakeUnknown {
+			t.Errorf("arguments count: %v: got %v, %v, %+v", count, got, err, s)
+		}
+		if unreadable := s.NoSigCheck != ""; unreadable != count { // only this user signs with that file
+			t.Errorf("arguments count: %v: %q", count, s.NoSigCheck)
+		}
 	}
 }
 
@@ -128,7 +138,7 @@ func TestConfigSources_SaysWhyNixDoesNotAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if _, err := ConfigSources(context.Background(), dir, false, nil); err == nil || err.Error() != "cannot tell which caches nix uses: exit status 1, https://me:xxxxx@h is not a setting" {
+	if _, err := ConfigSources(context.Background(), dir, false, nil, false); err == nil || err.Error() != "cannot tell which caches nix uses: exit status 1, https://me:xxxxx@h is not a setting" {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -147,12 +157,12 @@ func TestConfigSources_KeysNixSignsWith(t *testing.T) {
 		return `{"substituters":{"value":[]},"trusted-public-keys":{"value":["a-1:x"]},"secret-key-files":{"value":["` + f + `"]},"require-sigs":{"value":true}}`
 	}
 	stub(t, conf(file), "", "", `{}`)
-	s, _ := ConfigSources(context.Background(), top, false, nil)
+	s, _ := ConfigSources(context.Background(), top, false, nil, false)
 	if want := []string{"a-1:x", "mine-1:" + base64.StdEncoding.EncodeToString(pub)}; !slices.Equal(s.Client["trusted-public-keys"], want) || s.NoSigCheck != "" {
 		t.Errorf("got %q, %q", s.Client["trusted-public-keys"], s.NoSigCheck)
 	}
 	stub(t, conf(file+".gone"), "", "", `{}`)
-	if s, _ := ConfigSources(context.Background(), top, false, nil); s.NoSigCheck == "" {
+	if s, _ := ConfigSources(context.Background(), top, false, nil, false); s.NoSigCheck == "" {
 		t.Error("an unreadable key must switch the check off, and say so")
 	}
 }
@@ -163,7 +173,7 @@ func TestConfigSources_UnreadableNixConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	stub(t, `{"substituters":{"value":["https://a"]},"require-sigs":{"value":true}}`, "", "not json", `{}`)
-	if s, err := ConfigSources(context.Background(), top, false, nil); err != nil || !s.FlakeUnknown || s.NoSigCheck == "" {
+	if s, err := ConfigSources(context.Background(), top, false, nil, false); err != nil || !s.FlakeUnknown || s.NoSigCheck == "" {
 		t.Errorf("got %+v, %v", s, err)
 	}
 }
@@ -183,7 +193,7 @@ func TestConfigSources_AsksLixWhoIsTrusted(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if s, err := ConfigSources(context.Background(), dir, true, nil); err != nil || !s.Untrusted {
+	if s, err := ConfigSources(context.Background(), dir, true, nil, false); err != nil || !s.Untrusted {
 		t.Errorf("got %+v, %v, want an untrusted user", s, err)
 	}
 }
@@ -207,7 +217,7 @@ func TestConfigSources_ADaemonThatIsNotThereIsNoAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if s, err := ConfigSources(context.Background(), t.TempDir(), false, nil); err != nil || !strings.HasSuffix(s.NoTrust, "trusts this user: exit status 1, cannot connect to socket") {
+	if s, err := ConfigSources(context.Background(), t.TempDir(), false, nil, false); err != nil || !strings.HasSuffix(s.NoTrust, "trusts this user: exit status 1, cannot connect to socket") {
 		t.Errorf("got %+v, %v", s, err)
 	}
 }
@@ -225,7 +235,7 @@ func TestReadable_NixAlwaysAnswersInPlainText(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	ctx := context.Background()
 	_, _, errs := DryRunPlan(ctx, DryRunOptions{Dir: dir})
-	_, err := ConfigSources(ctx, dir, false, nil)
+	_, err := ConfigSources(ctx, dir, false, nil, false)
 	errs = errors.Join(errs, err, FlakeMetadata(ctx, dir, ".#x", false))
 	_, err = FlakeUpdate(ctx, dir, ".#x", nil, false, io.Discard)
 	errs = errors.Join(errs, err)
@@ -260,7 +270,7 @@ case "$call" in "store info") echo '{"trusted":false}' ;; *) echo '` + settings 
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			if _, err := ConfigSources(context.Background(), top, false, nil); !errors.Is(err, ErrStopped) {
+			if _, err := ConfigSources(context.Background(), top, false, nil, false); !errors.Is(err, ErrStopped) {
 				t.Errorf("%s, %s: err %v", call, stop, err)
 			}
 		}

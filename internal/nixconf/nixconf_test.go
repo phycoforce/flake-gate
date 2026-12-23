@@ -35,7 +35,11 @@ func TestEffective(t *testing.T) {
 			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://d"}, "trusted-public-keys": {"d-1:D"}, "trusted-substituters": {"https://ok/"}},
 				Client: Settings{"substituters": {"https://d", "https://mine", "https://ok?priority=1"}, "trusted-public-keys": {"d-1:D", "mine:M"}},
 				Flake:  Settings{"extra-substituters": {"https://b"}, "extra-trusted-public-keys": {"b-1:B"}}},
-			subs: []string{"https://d", "https://ok?priority=1"}, keys: []string{"d-1:D"}},
+			subs: []string{"https://d"}, keys: []string{"d-1:D"}},
+		"the daemon lets the user choose from its list": {
+			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://d", "https://e?x=1"}, "trusted-substituters": {"https://ok/"}},
+				Client: Settings{"substituters": {"https://ok", "https://d/", "https://e?x=1"}}},
+			subs: []string{"https://ok", "https://e?x=1"}},
 		"allowed, but nobody asks for it": {
 			s:    Sources{Client: Settings{"substituters": {"https://a"}, "trusted-substituters": {"https://ok"}}},
 			subs: []string{"https://a"}},

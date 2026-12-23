@@ -415,7 +415,7 @@ func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, 
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		if err := cmd.Run(); err != nil {
-			if j.Verdict != gate.Pass { // what an earlier check wrote is the better reason
+			if j.Verdict == gate.Violation || j.Killed { // what an earlier check wrote is the better reason
 				j.ByAccident = true
 				return j, nil
 			}
@@ -454,7 +454,7 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 	}
 	switch res.Verdict {
 	case gate.CannotJudge:
-		j.Reason, j.Permanent, j.Killed, j.Log = res.Reason, res.Permanent, res.Killed != "", res.Stderr
+		j.Reason, j.Permanent, j.Killed, j.Log = res.Reason, res.Permanent, res.Killed != "" || res.Stopped, res.Stderr
 		for _, h := range res.Health {
 			if !h.Up {
 				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", nixconf.Shown(h.Sub), h.Code))

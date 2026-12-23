@@ -63,8 +63,12 @@ func (s Sources) Effective(said string) Config {
 	c := Config{Substituters: wants(substituters), Keys: wants(keys), CheckSigs: s.RequireSigs}
 	if s.Untrusted {
 		c.Keys = s.Daemon[keys]
-		allowed := Without(c.Substituters, Without(c.Substituters, s.Daemon[mayAskFor]))
-		c.Substituters = slices.Concat(s.Daemon[substituters], Without(allowed, s.Daemon[substituters]))
+		// The user's list still replaces the daemon's, without what is not allowed
+		// word for word, options included.
+		allowed := slices.Concat(s.Daemon[substituters], s.Daemon[mayAskFor])
+		c.Substituters = slices.DeleteFunc(slices.Clone(c.Substituters), func(u string) bool {
+			return !slices.Contains(allowed, u) && !slices.Contains(allowed, u+"/")
+		})
 	}
 	c.Keys = firstOfEachName(c.Keys)
 	return c

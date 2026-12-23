@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -230,8 +231,10 @@ func TestFlakeUpdate_StopsWhatNixStarted(t *testing.T) {
 // Nix has many threads, and any of them may start something.
 func TestStartedBy_AnyThread(t *testing.T) {
 	started, done := make(chan int), make(chan struct{})
+	var threads sync.WaitGroup
+	defer threads.Wait()
 	for range 3 {
-		go func() {
+		threads.Go(func() {
 			runtime.LockOSThread() // and never unlocked, so that each has its own
 			for range 2 {
 				cmd := exec.Command("sleep", "60")
@@ -244,7 +247,7 @@ func TestStartedBy_AnyThread(t *testing.T) {
 				started <- cmd.Process.Pid
 			}
 			<-done
-		}()
+		})
 	}
 	var all []int
 	for range 6 {
@@ -260,7 +263,7 @@ func TestStartedBy_AnyThread(t *testing.T) {
 }
 
 func TestCrashed(t *testing.T) {
-	for how, want := range map[string]bool{"kill -KILL $$": false, "kill -TERM $$": false, "kill -ABRT $$": true, "kill -SEGV $$": true, "exit 1": false} {
+	for how, want := range map[string]bool{"kill -KILL $$": false, "kill -TERM $$": false, "kill -INT $$": false, "kill -HUP $$": false, "kill -ABRT $$": true, "kill -SEGV $$": true, "exit 1": false} {
 		err := exec.Command("sh", "-c", how).Run()
 		if Crashed(fmt.Errorf("%w (%w)", ErrStopped, err)) != want {
 			t.Errorf("%s: %v", how, !want)

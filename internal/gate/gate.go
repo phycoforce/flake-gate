@@ -71,6 +71,7 @@ type Result struct {
 	Permanent   bool               // a cannot-judge that no re-run will clear
 	Refused     string             // set if the reason is packages signed with a key nix does not trust
 	Killed      string             // set if the reason is a package that was killed while evaluation built it
+	Stopped     bool               // the reason is that nix itself was stopped
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
 	Violations  []ViolationRow
@@ -383,7 +384,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		case !in.Elsewhere:
 			return cannotEverJudge(
 				fmt.Sprintf("nix does not use %s on this machine, and would compile what only comes from there: %s", strings.Join(subs, ", "), names),
-				"add those substituters and their public keys to nix.conf: a cache in the policy is only asked, nix does not learn of it. If this judges for another machine, set CI=1.", health)
+				"add those substituters and their public keys to "+nixConfOf(sources)+": a cache in the policy is only asked, nix does not learn of it. If this judges for another machine, set CI=1.", health)
 		}
 		stderrLines = append(stderrLines, fmt.Sprintf("-- flake-gate: nix does not use %s on this machine. Counted as cached because the policy lists it: %s", strings.Join(subs, ", "), names))
 	}
@@ -413,7 +414,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		}
 		fetched := probeClient.CheckFetched(ctx, slices.Concat(plan.FetchPaths(), built), config.Substituters, config.Keys)
 		if len(fetched.Refused) > 0 {
-			return judgeRefused(fetched.Refused, health)
+			return judgeRefused(fetched.Refused, sources, health)
 		}
 		missing := slices.DeleteFunc(fetched.Unconfirmed, func(p string) bool { return slices.Contains(built, p) })
 		if len(missing) > 0 {
@@ -699,7 +700,7 @@ func ignoredSubstituters(effect string, unused []string, health []probe.Health) 
 }
 
 // judgeRefused is the verdict on packages nix plans to fetch and will refuse.
-func judgeRefused(refused []probe.Refused, health []probe.Health) Result {
+func judgeRefused(refused []probe.Refused, sources nixconf.Sources, health []probe.Health) Result {
 	var from []string
 	unsure := true
 	for _, r := range refused {
@@ -711,10 +712,22 @@ func judgeRefused(refused []probe.Refused, health []probe.Health) Result {
 	if unsure {
 		return cannotJudge(reason+". Another cache did not answer", nil, health)
 	}
-	res := cannotEverJudge(reason, "add the cache's public key to trusted-public-keys in nix.conf, or to the flake's nixConfig and set acceptFlakeConfig. "+
+	or := ", or to the flake's nixConfig and set acceptFlakeConfig"
+	if sources.Untrusted {
+		or = ""
+	}
+	res := cannotEverJudge(reason, "add the cache's public key to trusted-public-keys in "+nixConfOf(sources)+or+". "+
 		"If a key of that name is there already, the cache has changed it: ask its owner, then replace the old one, because nix only uses the first of a name.", health)
 	res.Refused = refusedNames(refused)
 	return res
+}
+
+// nixConfOf names the nix.conf that counts for this user.
+func nixConfOf(s nixconf.Sources) string {
+	if s.Untrusted {
+		return "/etc/nix/nix.conf (the nix daemon ignores this user's own)"
+	}
+	return "nix.conf"
 }
 
 func refusedNames(refused []probe.Refused) string {

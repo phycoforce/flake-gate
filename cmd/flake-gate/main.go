@@ -180,10 +180,17 @@ type executeOptions struct {
 // retryPause is how long to wait before asking a server again.
 var retryPause = time.Second
 
+// nixConfig asks nix which caches and keys it goes by. A daemon that does not
+// trust this user ignores the arguments, but CI usually judges for a machine with
+// another one.
+func nixConfig(ctx context.Context, opts executeOptions) (nixconf.Sources, error) {
+	return nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs, opts.CI || inCI())
+}
+
 // onlyNixCanAsk lists the caches nix is configured with that no policy can name
 // usefully. Without them, what they have would be recorded in the baseline.
 func onlyNixCanAsk(ctx context.Context, opts executeOptions) ([]string, error) {
-	sources, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+	sources, err := nixConfig(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -210,11 +217,11 @@ func notRun(reason string, err error) (int, gate.Result) {
 	var failed *exec.ExitError
 	switch {
 	case errors.Is(err, nixexec.ErrStopped):
-		next = gate.MaybeNoMemory
+		next, res.Stopped = gate.MaybeNoMemory, true
 	case errors.Is(err, nixexec.ErrUnreadable):
 		next, res.Permanent = gate.UnreadableNix, true
 	case errors.As(err, &failed): // it asks nobody, so it will fail again
-		next, res.Permanent = "run nix config show --json, and fix what it complains about.", true
+		next, res.Permanent = "correct what nix complains about, in a nix.conf or in the arguments after --.", true
 	case errors.Is(err, exec.ErrNotFound):
 		next = "nix has to be on your PATH."
 	}
@@ -349,7 +356,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			return nixexec.DerivationShow(ctx, opts.Repo, store, drvs, 300)
 		},
 		NixConfig: func() (nixconf.Sources, bool) {
-			s, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+			s, err := nixConfig(ctx, opts)
 			configErr = err
 			if s.NoTrust != "" {
 				if store == "" && !slices.Contains(opts.ExtraArgs, "--store") && !opts.CI && !inCI() {

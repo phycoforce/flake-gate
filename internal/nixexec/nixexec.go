@@ -236,16 +236,16 @@ func saying(err error) error {
 // ConfigSources asks nix, and the flake in dir or above it, for everything
 // that decides which caches and keys nix goes by. Without it, nobody would
 // notice a cache nix does not use, or a key it does not trust. elsewhere: the
-// toplevel is another flake than that one. args are what nix build gets besides.
-func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string) (s nixconf.Sources, err error) {
+// toplevel is another flake than that one. args are what nix build gets besides,
+// and argsCount says that they count even if the daemon does not trust this user.
+func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string, argsCount bool) (s nixconf.Sources, err error) {
+	args = settingsIn(args)
 	unknown := func(err error) error { return fmt.Errorf("cannot tell which caches nix uses: %w", saying(err)) }
 	settings := func(args []string, env ...string) (lists nixconf.Settings, requireSigs bool, err error) {
-		// This user may be the only one who has switched the command on.
-		show := append([]string{"config", "show", "--json", "--extra-experimental-features", "nix-command"}, args...)
 		var raw map[string]struct {
 			Value any `json:"value"`
 		}
-		if err := nixJSON(ctx, dir, env, &raw, show...); err != nil {
+		if err := nixJSON(ctx, dir, env, &raw, append([]string{"config", "show", "--json"}, args...)...); err != nil {
 			return nil, false, unknown(err)
 		}
 		lists = nixconf.Settings{}
@@ -260,7 +260,7 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		}
 		return lists, requireSigs, nil
 	}
-	if s.Client, s.RequireSigs, err = settings(settingsIn(args)); err != nil {
+	if s.Client, s.RequireSigs, err = settings(args); err != nil {
 		return s, err
 	}
 
@@ -278,21 +278,26 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		s.NoTrust = "cannot tell whether the nix daemon trusts this user: " + saying(err).Error()
 	}
 	if err == nil && (info.Trusted == false || info.Trusted == 0.0) {
-		s.Untrusted = true // and then the daemon ignores args as well
-		if s.Daemon, s.RequireSigs, err = settings(nil, "NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="); err != nil {
+		s.Untrusted = true
+		if !argsCount {
+			args = nil
+		}
+		if s.Daemon, s.RequireSigs, err = settings(args, "NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="); err != nil {
 			return s, err
 		}
 	}
 	// Nix also trusts the keys it signs with itself.
-	for _, conf := range []nixconf.Settings{s.Client, s.Daemon} {
-		for _, file := range conf["secret-key-files"] {
-			key, err := publicKey(file)
-			if err != nil {
-				s.NoSigCheck = "a file in nix's secret-key-files cannot be read"
-				continue
-			}
-			conf["trusted-public-keys"] = append(conf["trusted-public-keys"], key)
+	conf := s.Client
+	if s.Untrusted {
+		conf = s.Daemon
+	}
+	for _, file := range conf["secret-key-files"] {
+		key, err := publicKey(file)
+		if err != nil {
+			s.NoSigCheck = "a file in nix's secret-key-files cannot be read"
+			continue
 		}
+		conf["trusted-public-keys"] = append(conf["trusted-public-keys"], key)
 	}
 
 	flake := FlakeDir(dir)
@@ -301,13 +306,13 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		return s, nil
 	}
 	// Imported, not evaluated as a flake, which would fetch its inputs.
-	var conf map[string]any
-	err = nixJSON(ctx, flake, nil, &conf, "eval", "--json", "--option", "pure-eval", "false", "--option", "restrict-eval", "false", "--file", "flake.nix", "nixConfig")
+	var asks map[string]any
+	err = nixJSON(ctx, flake, nil, &asks, "eval", "--json", "--option", "pure-eval", "false", "--option", "restrict-eval", "false", "--file", "flake.nix", "nixConfig")
 	var failed *exec.ExitError
 	switch {
 	case err == nil:
 		s.Flake = nixconf.Settings{}
-		for name, v := range conf {
+		for name, v := range asks {
 			if w, ok := words(v); ok {
 				s.Flake[name] = w
 			}
@@ -415,7 +420,8 @@ func words(v any) ([]string, bool) {
 }
 
 func nixJSON(ctx context.Context, dir string, env []string, v any, args ...string) error {
-	cmd := readable(ctx, dir, args...)
+	// Maybe only this user has switched the command on, or only for nix build.
+	cmd := readable(ctx, dir, append(args, "--extra-experimental-features", "nix-command")...)
 	cmd.Env = append(cmd.Env, env...)
 	out, err := output(ctx, cmd)
 	if err != nil {

@@ -149,7 +149,8 @@ func (r *run) update(targets []string) (*Judgement, error) {
 	}
 	r.logf(">> flake-update: batch attempt (%d inputs)", len(targets))
 	if err := r.bump(targets); err != nil {
-		if stop, err := r.undecided(err, "while resolving inputs"); stop != nil || err != nil {
+		// A nix that was killed may get through with less at a time.
+		if stop, err := r.undecided(err, "while resolving inputs"); stop != nil && !stop.Killed || err != nil {
 			return stop, err
 		}
 		if stop, err := r.holdUnfetchable(targets, err); stop != nil || err != nil {

@@ -245,16 +245,22 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 // another one failed by itself. Those that need it fail after it.
 func killedBuild(planText string) string {
 	named, found := "a package", ""
+	wasKilled := map[string]bool{} // of all whose builder failed
 	for line := range strings.Lines(planText) {
 		if drv := reDrv.FindString(line); drv != "" {
 			named = drv // some versions give the reason in the next line
 		}
-		switch m := reBuilderEnded.FindStringSubmatch(line); {
-		case m == nil:
-		case !slices.Contains(killed, m[1]):
+		if m := reBuilderEnded.FindStringSubmatch(line); m != nil {
+			// Killed on another machine, it is reported again with an exit code.
+			wasKilled[named] = wasKilled[named] || slices.Contains(killed, m[1])
+			if wasKilled[named] {
+				found = named
+			}
+		}
+	}
+	for _, was := range wasKilled {
+		if !was {
 			return ""
-		default:
-			found = named
 		}
 	}
 	return found

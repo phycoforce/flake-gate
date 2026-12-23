@@ -55,6 +55,7 @@ case "$1 $2" in
 	;;
 build*)
 	case "$*" in *--no-link*) exit "${STUB_BUILD_RC:-0}" ;; esac
+	[ ! -e outage.nix ] || { echo "error: unable to download 'https://h/x': HTTP error 502" >&2; exit 1; }
 	[ -z "$STUB_PLAN" ] || { echo "$STUB_PLAN" >&2; exit 1; }
 	if [ -n "$STUB_BLIP" ] && ! [ -e "$STUB_BLIP" ]; then # down for the first plan only
 		touch "$STUB_BLIP"
@@ -257,6 +258,34 @@ func TestExecuteUpdate_AKilledBuildDoesNotStopTheOthers(t *testing.T) {
 	r.fetching(t, `case "$*" in *" a "*) echo "error: 404" >&2; exit 1 ;; esac`)
 	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "old new new" {
 		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+// The first check writes half of something, which cannot be judged. The second
+// one completes it, but not for b. That holds b, and stops nothing.
+func TestExecuteUpdate_AFailedCheckAfterAnOutage(t *testing.T) {
+	r := newRig(t)
+	r.pol.Update.Checks = []policy.Check{{Name: "one", Run: "echo >outage.nix"}, {Name: "two", Run: `rm outage.nix; ! grep -q '"b-node".*new' flake.lock`}}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "new old new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "commit-message.txt")); !strings.Contains(got, "held: b (two failed)\n") {
+		t.Errorf("commit message:\n%s", got)
+	}
+}
+
+// Not a build this time, but nix itself, while it evaluates.
+func TestExecuteUpdate_AKilledNixMayLackMemory(t *testing.T) {
+	r := newRig(t)
+	nix := filepath.Join(filepath.Dir(r.log), "nix")
+	if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\nbuild*)\n", "\nbuild*)\nkill -KILL $$\n", 1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "nix was stopped (signal: killed). No input was blamed or committed; re-run it. If that does not help, this machine may be short of memory.\n") {
+		t.Errorf("summary:\n%s", got)
 	}
 }
 

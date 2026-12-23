@@ -86,6 +86,41 @@ esac
 	}
 }
 
+// The daemon of this machine ignores what an untrusted user asks for after --. A
+// store of one's own does not go through it, but a switch does.
+func TestNixConfig_WhenArgumentsCount(t *testing.T) {
+	dir := t.TempDir()
+	stub := `#!/bin/sh
+case "$1 $*" in
+"store "*) echo '{"trusted":false}' ;;
+"config "*k-1:x*) echo '{"substituters":{"value":[]},"require-sigs":{"value":true},"trusted-public-keys":{"value":["k-1:x"]}}' ;;
+*) echo '{"substituters":{"value":[]},"require-sigs":{"value":true}}' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	key := []string{"--option", "extra-trusted-public-keys", "k-1:x"}
+	for name, c := range map[string]struct {
+		ci   string
+		opts executeOptions
+		want bool
+	}{
+		"this machine":       {"", executeOptions{ExtraArgs: key}, false},
+		"CI":                 {"1", executeOptions{ExtraArgs: key}, true},
+		"update --ci":        {"", executeOptions{ExtraArgs: key, CI: true}, true},
+		"a store of its own": {"", executeOptions{ExtraArgs: append([]string{"--store", "/s"}, key...)}, false},
+	} {
+		t.Setenv("CI", c.ci)
+		c.opts.Repo = dir
+		s, err := nixConfig(context.Background(), c.opts)
+		if got := len(s.Effective("").Keys) == 1; err != nil || got != c.want {
+			t.Errorf("%s: the key counts: %v, %v", name, got, err)
+		}
+	}
+}
+
 // Every package is looked up, however few lookups the policy allows, unless
 // it allows none.
 func TestExecuteGate_WriteBaselineAsksAboutEverything(t *testing.T) {

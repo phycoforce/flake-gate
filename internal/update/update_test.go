@@ -402,12 +402,21 @@ func TestRun_AStoppedNixBlamesNoInput(t *testing.T) {
 		if last := f.calls[len(f.calls)-1]; c.unreadable == nil && c.bump[strings.TrimPrefix(last, "bump ")] != killed {
 			t.Errorf("%s: went on: %v", name, f.calls)
 		}
-		if name == "all together" && len(f.calls) != 1 {
-			t.Errorf("%s: went on: %v", name, f.calls)
+	}
+	// Killed once, with all of them. Each on its own is less work.
+	f := newFake("a", "b", "c")
+	f.judge = refuses("a")
+	f.bumpErr = func([]string) error {
+		if len(f.calls) == 1 {
+			return killed
 		}
+		return nil
+	}
+	if res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet); err != nil || outcome(res) != "a=held(a is broken) b=kept@new c=kept@new" {
+		t.Errorf("only the first time: %s, %+v, %v", outcome(res), res.CannotJudge, err)
 	}
 	// Combining is only for what is held already.
-	f := newFake("a", "b", "c")
+	f = newFake("a", "b", "c")
 	f.judge = refuses("a", "b")
 	f.bumpErr = func(in []string) error {
 		if len(in) == 2 {
