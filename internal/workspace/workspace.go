@@ -271,7 +271,15 @@ func (s *Scratch) State() (string, error) {
 	if err := os.Remove(index); err != nil && !gone(err) {
 		return "", err
 	}
-	if _, err := copyFile(filepath.Join(s.clone, ".git", "index"), index); err != nil {
+	original := filepath.Join(s.clone, ".git", "index")
+	info, err := os.Stat(original)
+	if err != nil {
+		return "", err
+	}
+	if _, err := copyFile(original, index); err != nil {
+		return "", err
+	}
+	if err := keepAge(index, info); err != nil {
 		return "", err
 	}
 	return s.stage("GIT_INDEX_FILE=" + index)
@@ -281,6 +289,10 @@ func (s *Scratch) State() (string, error) {
 // The index is then as it was, for checks that look at git diff.
 func (s *Scratch) Staged(f func()) error {
 	index := filepath.Join(s.clone, ".git", "index")
+	info, err := os.Stat(index)
+	if err != nil {
+		return err
+	}
 	before, err := os.ReadFile(index)
 	if err != nil {
 		return err
@@ -289,7 +301,16 @@ func (s *Scratch) Staged(f func()) error {
 		return err
 	}
 	f()
-	return os.WriteFile(index, before, 0o644)
+	if err := os.WriteFile(index, before, 0o644); err != nil {
+		return err
+	}
+	return keepAge(index, info)
+}
+
+// keepAge matters to git: it only looks into a file whose time and size are
+// unchanged if the index is no younger than that file.
+func keepAge(index string, was fs.FileInfo) error {
+	return os.Chtimes(index, was.ModTime(), was.ModTime())
 }
 
 func (s *Scratch) stage(env ...string) (string, error) {
