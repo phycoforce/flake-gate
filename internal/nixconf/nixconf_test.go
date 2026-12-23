@@ -38,7 +38,7 @@ func TestEffective(t *testing.T) {
 			subs: []string{"https://d"}, keys: []string{"d-1:D"}},
 		"the daemon lets the user choose from its list": {
 			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://d", "https://e?x=1"}, "trusted-substituters": {"https://ok/"}},
-				Client: Settings{"substituters": {"https://ok", "https://d/", "https://e?x=1"}}},
+				Client: Settings{"substituters": {"https://ok", "https://d/", "https://e?x=1", "https://ok/"}}},
 			subs: []string{"https://ok/", "https://e?x=1"}},
 		"the options may be in another order, and the slash before them missing": {
 			s: Sources{Untrusted: true, Daemon: Settings{"substituters": {"https://d/?b=2&a=1"}},
