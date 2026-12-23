@@ -38,7 +38,7 @@ Save this as `flake-gate.json` in your flake, with your host's name and any othe
 Then check the lock you have now:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.8.2 -- check --policy flake-gate.json --cold
+$ nix run github:phycoforce/flake-gate/v0.8.3 -- check --policy flake-gate.json --cold
 ```
 
 The first run downloads Go and builds flake-gate from source, because no cache has it. That is about 300 MB and takes a minute or two.
@@ -48,7 +48,7 @@ The first run downloads Go and builds flake-gate from source, because no cache h
 The first run usually lists a few packages that no cache ever has, such as unfree ones. If you are fine with building those yourself, record them as your baseline:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.8.2 -- check --policy flake-gate.json --cold --write-baseline
+$ nix run github:phycoforce/flake-gate/v0.8.3 -- check --policy flake-gate.json --cold --write-baseline
 ```
 
 This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then on, so read it before you commit it. Packages that Hydra failed to build, or has not finished, are left out, because waiting fixes those.
@@ -56,7 +56,7 @@ This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then o
 ## Update inputs
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.8.2 -- update --policy flake-gate.json
+$ nix run github:phycoforce/flake-gate/v0.8.3 -- update --policy flake-gate.json
 ```
 
 Get `check` to pass on your current lock first. As long as it fails, every input is held for the same reason.
@@ -88,7 +88,7 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - id: update
-        run: nix run github:phycoforce/flake-gate/v0.8.2 -- update --ci --policy flake-gate.json
+        run: nix run github:phycoforce/flake-gate/v0.8.3 -- update --ci --policy flake-gate.json
       - if: steps.update.outputs.changed == 'true'
         run: |
           git config user.name 'github-actions[bot]'
@@ -109,7 +109,7 @@ A cache that does not answer only matters if something is missing that it might 
 ```nix
 # flake.nix
 inputs.flake-gate = {
-  url = "github:phycoforce/flake-gate/v0.8.2";
+  url = "github:phycoforce/flake-gate/v0.8.3";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
