@@ -83,6 +83,8 @@ func (j Judgement) Explain() string {
 		why += " (down: " + strings.Join(j.Down, ", ") + ")"
 	}
 	switch {
+	case j.Next != "":
+		advice = j.Next
 	case j.Permanent:
 		advice = "re-running will not help, see the run log."
 	case j.Killed:

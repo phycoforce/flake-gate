@@ -2,7 +2,8 @@
 # Runs `flake-gate check` on tests/flake under several Nix and Lix versions,
 # and `flake-gate update` on a flake that imports from a package. Then a local
 # update has to keep the user's access tokens, and neither a stopped Nix, nor a
-# killed build of an import, nor a machine that does not allow one is a verdict.
+# killed build of an import, nor a machine that does not allow one, nor a feature
+# that is switched off is a verdict.
 # Their plan and derivation formats differ; the answer must not.
 #
 # Usage: tests/nix-versions.sh <flake-gate binary>
@@ -111,7 +112,8 @@ EOF
 echo test-import >"$work/import/flake-gate-baseline.txt"
 
 # Runs a command on a machine with user namespaces ("allowed"), with some that
-# Nix cannot use, as on Ubuntu ("unusable"), or without any ("none").
+# Nix cannot use, as on Ubuntu ("unusable"), or without any ("none"). Nix does not
+# test for network namespaces ("no network") or terminals ("no terminals").
 namespaces() {
   local how="$1"
   shift
@@ -124,7 +126,21 @@ namespaces() {
   none)
     unshare --user --map-current-user --keep-caps sh -c 'echo 0 >/proc/sys/user/max_user_namespaces && exec "$@"' sh "$@"
     ;;
+  "no network")
+    unshare --user --map-current-user --keep-caps sh -c 'echo 0 >/proc/sys/user/max_net_namespaces && exec "$@"' sh "$@"
+    ;;
+  "no terminals")
+    unshare --user --map-root-user --mount sh -c 'mount -t tmpfs none /dev/pts && exec unshare --user "$@"' sh \
+      --map-user="$(id -u)" --map-group="$(id -g)" "$@"
+    ;;
   esac
+}
+
+# Runs a command without any setting but those in $USER_CONF.
+mkdir "$work/no-conf"
+echo "experimental-features = nix-command" >"$work/half.conf"
+without_features() {
+  env -u NIX_CONFIG PATH="$nix/bin:$PATH" NIX_CONF_DIR="$work/no-conf" NIX_USER_CONF_FILES="${USER_CONF:-/dev/null}" "$@"
 }
 
 failed=0
@@ -202,12 +218,15 @@ for spec in "${versions[@]}"; do
   fi
 
   # Older versions would go on without a sandbox if they may.
-  for how in allowed unusable none; do
-    rc=0 want=2
-    [ "$how" != allowed ] || want=0
+  for how in allowed unusable none "no network" "no terminals"; do
+    rc=0 want=2 says="is not allowed the namespaces it needs"
+    case "$how" in
+    allowed) want=0 says="" ;;
+    no\ *) says="could not start a process it needs to evaluate this flake" ;;
+    esac
     PATH="$nix/bin:$PATH" NIX_CONFIG="sandbox-fallback = true" namespaces "$how" \
       "$gate" check --cold --repo "$work/import" --policy "$work/slow/policy.json" >"$work/log" 2>&1 || rc=$?
-    if [ "$rc" -eq "$want" ] && { [ "$rc" -eq 0 ] || grep -q "is not allowed the namespaces it needs" "$work/log"; }; then
+    if [ "$rc" -eq "$want" ] && grep -q "$says" "$work/log"; then
       echo "ok    $version, user namespaces: $how"
     else
       echo "FAIL  $version, user namespaces: $how (exit $rc)"
@@ -215,5 +234,23 @@ for spec in "${versions[@]}"; do
       failed=1
     fi
   done
+
+  # What the message suggests has to help, and so do the arguments Nix suggests.
+  import=(check --cold --repo "$work/import" --policy "$work/slow/policy.json")
+  rc=0 suggested=0 arguments=0 update=0
+  without_features "$gate" "${import[@]}" >"$work/log" 2>&1 || rc=$?
+  sed -n 's/.*add this line at the end of .*nix\.conf: //p' "$work/log" >"$work/suggested.conf"
+  USER_CONF="$work/suggested.conf" without_features "$gate" "${import[@]}" >>"$work/log" 2>&1 || suggested=$?
+  without_features "$gate" "${import[@]}" -- --extra-experimental-features "nix-command flakes" >>"$work/log" 2>&1 || arguments=$?
+  USER_CONF="$work/half.conf" without_features "$gate" update --repo "$work/flakes/system" \
+    --policy "$work/flakes/system/policy.json" >>"$work/log" 2>&1 || update=$?
+  if [ "$rc $suggested $arguments $update" = "2 0 0 2" ] && grep -q "feature 'nix-command' is switched off" "$work/log" &&
+    grep -q "cannot judge - nix's experimental feature 'flakes' is switched off" "$work/log"; then
+    echo "ok    $version, features switched off"
+  else
+    echo "FAIL  $version, features switched off (exit $rc, as suggested $suggested, with arguments $arguments, update $update)"
+    tail -n 40 "$work/log"
+    failed=1
+  fi
 done
 exit "$failed"

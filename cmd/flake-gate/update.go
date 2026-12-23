@@ -339,9 +339,10 @@ func (c *candidate) readableOnceChanged(ctx context.Context, repo string) error 
 	if err := errors.Join(err, lock.Close()); err != nil {
 		return err
 	}
+	var off nixexec.FeatureOff
 	if err := nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig); errors.Is(err, nixexec.ErrStopped) {
 		return err
-	} else if err != nil {
+	} else if err != nil && !errors.As(err, &off) { // the first update will say that
 		return fmt.Errorf("nix cannot read this flake with a changed flake.lock while a submodule is not checked out (%s) - run: %sgit submodule update --init --recursive\n%w", names, goTo(repo), err)
 	}
 	return c.Restore()
@@ -450,7 +451,7 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 	}
 	if res.CannotBuild && label != update.CurrentLock {
 		// The other inputs may not need a build to evaluate.
-		return update.Judgement{Verdict: gate.Violation, Reason: "nix has to build what it imports from, but is not allowed the namespaces it needs - see the run log"}
+		return update.Judgement{Verdict: gate.Violation, Reason: res.Reason + " - see the run log", ByAccident: !res.Permanent}
 	}
 	if res.Killed != "" && label != update.CurrentLock {
 		// The other inputs may not need that package.
@@ -461,6 +462,9 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
 		// Whichever of its calls that was.
 		j.Killed = res.Killed != "" || res.CannotBuild || strings.Contains(res.Reason, nixexec.ErrStopped.Error())
+		if res.CannotBuild && !res.Permanent {
+			j.Next = res.Next
+		}
 		for _, h := range res.Health {
 			if !h.Up {
 				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", nixconf.Shown(h.Sub), h.Code))

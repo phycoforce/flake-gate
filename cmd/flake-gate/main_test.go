@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/phycoforce/flake-gate/internal/cachetest"
 	"github.com/phycoforce/flake-gate/internal/gate"
@@ -123,6 +124,32 @@ esac
 		}
 		if got := strings.Contains(string(calls), "accept-flake-config"); got != trust {
 			t.Errorf("trust=%v, but nix was called with:\n%s", trust, calls)
+		}
+	}
+}
+
+// The first thing a new user may run into, after nix run with the features on its
+// command line. No wait helps, and the flake is not to blame.
+func TestCheck_AFeatureIsOff(t *testing.T) {
+	dir := t.TempDir()
+	stub := "#!/bin/sh\n" + saysConfig + "echo \"error: experimental Nix feature 'nix-command' is disabled; add '--extra-experimental-features nix-command' to enable it\" >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	pol, err := policy.Policy{Toplevel: ".#x", Substituters: []string{"http://127.0.0.1:1"}}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []executeOptions{{}, {Cold: true}, {Cold: true, WriteBaseline: true}} {
+		o.Repo, o.Policy = dir, pol
+		p := quick(50)
+		code, res := p.judge(context.Background(), o)
+		if code != 2 || res.Verdict != gate.CannotJudge || !res.Permanent || res.Eval != nil || p.left != 50*time.Millisecond {
+			t.Errorf("code %d, %v left, got %+v", code, p.left, res)
+		}
+		if said := strings.Join(res.Stderr, "\n"); !strings.HasSuffix(said, "nix's experimental feature 'nix-command' is switched off\n   nothing was judged; add this line at the end of your nix.conf, usually ~/.config/nix/nix.conf: extra-experimental-features = nix-command flakes") {
+			t.Errorf("said:\n%s", said)
 		}
 	}
 }

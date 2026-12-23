@@ -215,9 +215,12 @@ func notRun(reason string, err error) (int, gate.Result) {
 	res := gate.Result{Verdict: gate.CannotJudge, Reason: reason + err.Error()}
 	next := "re-run it."
 	var failed *exec.ExitError
+	var off nixexec.FeatureOff
 	switch {
 	case errors.Is(err, nixexec.ErrStopped):
 		next = gate.MaybeNoMemory
+	case errors.As(err, &off):
+		next, res.Permanent = off.Next(), true
 	case errors.Is(err, nixexec.ErrUnreadable):
 		next, res.Permanent = gate.UnreadableNix, true
 	case errors.As(err, &failed): // it asks nobody, so it will fail again

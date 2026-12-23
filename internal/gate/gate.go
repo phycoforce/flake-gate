@@ -71,7 +71,8 @@ type Result struct {
 	Permanent   bool               // a cannot-judge that no re-run will clear
 	Refused     string             // set if the reason is packages signed with a key nix does not trust
 	Killed      string             // set if the reason is a package that was killed while evaluation built it
-	CannotBuild bool               // set if the reason is that nix may not build what evaluation needs
+	CannotBuild bool               // set if the reason is that nix cannot build what evaluation needs, here or now
+	Next        string             // what to do about that
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
 	Violations  []ViolationRow
@@ -146,7 +147,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			}
 			return cannotJudge(net.Reason, nil, health)
 		}
-		if net.NoNamespaces {
+		if net.NoNamespaces || net.NotStarted != "" {
 			// Maybe nix only has to build it because of an outage.
 			o := outageOf(net, health, turnedAway)
 			down := o.any && !o.lasts
@@ -154,6 +155,10 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			switch {
 			case down:
 				advice = o.advice
+			case net.Forbidden:
+				advice = "allow all that nix's sandbox needs where nix builds. In a systemd service, ProtectHostname=, PrivateDevices=, RestrictNamespaces= and SystemCallFilter= may forbid some of it."
+			case net.NotStarted != "":
+				advice = "re-run it. If that does not help, there may be too many processes, not enough memory, or a limit on namespaces, such as sysctl user.max_net_namespaces. In a systemd service, RestrictNamespaces= and SystemCallFilter= may be the reason."
 			case !in.Cold: // the daemon has them, except in a container
 				advice = "allow namespaces where nix builds, or set sandbox-fallback = true in the nix.conf there."
 			}
@@ -161,7 +166,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 				advice = "run this without --cold, or " + advice
 			}
 			res := appendCannotJudge(Result{Stderr: splitLines(in.PlanText)}, net.Reason, net.Evidence, health, advice)
-			res.Permanent, res.CannotBuild = !down, !down
+			res.Permanent, res.CannotBuild, res.Next = !down && (net.NoNamespaces || net.Forbidden), !down, advice
 			return res
 		}
 		if net.Killed != "" {

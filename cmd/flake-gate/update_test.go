@@ -225,7 +225,7 @@ func TestExecuteUpdate_NoNamespaces(t *testing.T) {
 		code       int
 		lock, says string
 	}{
-		"b": {0, "new old new", "| b | held | nix has to build what it imports from, but is not allowed the namespaces it needs - see the run log |"},
+		"b": {0, "new old new", "| b | held | nix has to build a package to evaluate this flake, but is not allowed the namespaces it needs - see the run log |"},
 		" ": {2, "old old old", "but is not allowed the namespaces it needs. No input was blamed or committed; re-running will not help, see the run log."},
 	} {
 		r := newRig(t)
@@ -238,6 +238,68 @@ func TestExecuteUpdate_NoNamespaces(t *testing.T) {
 		}
 		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.says) {
 			t.Errorf("%q: summary:\n%s", needs, got)
+		}
+	}
+}
+
+// The same if something else keeps nix from building it. If that may pass, the input
+// gets a second chance, but no wait for an outage.
+func TestExecuteUpdate_ABuildThatCannotStart(t *testing.T) {
+	const reason = "nix could not start a process it needs to evaluate this flake: "
+	for name, c := range map[string]struct {
+		says, needs, once string
+		code              int
+		lock, summary     string
+		plans             int // the rig makes two of an input that passes
+	}{
+		"forbidden":            {"cannot set host name: Operation not permitted", "b", "no", 0, "new old new", "| b | held | " + reason + "cannot set host name: Operation not permitted - see the run log |", 6},
+		"for all, and forever": {"cannot set host name: Operation not permitted", " ", "no", 2, "old old old", reason + "cannot set host name: Operation not permitted. No input was blamed or committed; re-running will not help, see the run log.", 5},
+		"busy":                 {"unable to fork: Resource temporarily unavailable", "b", "no", 0, "new old new", "| b | held | " + reason + "unable to fork: Resource temporarily unavailable - see the run log |", 7},
+		"busy for all":         {"unable to fork: Resource temporarily unavailable", " ", "no", 2, "old old old", reason + "unable to fork: Resource temporarily unavailable. No input was blamed or committed; re-run it. If that does not help, there may be too many processes, ", 5},
+		"busy once":            {"unable to fork: Resource temporarily unavailable", "b", "", 0, "new new new", "| b | kept | new |", 7},
+	} {
+		r := newRig(t)
+		t.Setenv("STUB_KILLED", c.needs)
+		t.Setenv("STUB_KILLED_ONCE", c.once)
+		t.Setenv("STUB_KILLED_SAYS", "error: "+c.says)
+		if code, err := r.run(t, updateArgs{CI: true, Wait: time.Second}); code != c.code || err != nil || r.state(t) != c.lock {
+			t.Errorf("%s: code %d, err %v, lock %s", name, code, err, r.state(t))
+		}
+		if n := strings.Count(slurp(r.log), "|build "); n != c.plans {
+			t.Errorf("%s: nix planned %d times, want %d", name, n, c.plans)
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.summary) {
+			t.Errorf("%s: summary:\n%s", name, got)
+		}
+	}
+}
+
+// Nix may not even update a lock. That is no fault of the flake, nor of a submodule
+// that is not checked out.
+func TestExecuteUpdate_AFeatureIsOff(t *testing.T) {
+	for _, feature := range []string{"nix-command", "flakes"} {
+		r := newRig(t)
+		nix := filepath.Join(filepath.Dir(r.log), "nix")
+		if err := os.WriteFile(nix, []byte("#!/bin/sh\necho \"error: experimental Nix feature '"+feature+"' is disabled; add '--extra-experimental-features "+feature+"' to enable it\" >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, submodule := range []string{"", "absent"} {
+			if submodule != "" {
+				setup := exec.Command("sh", "-euc", `
+					git() { command git -c user.name=t -c user.email=t@t -c protocol.file.allow=always "$@"; }
+					cd "$0"; git init -q; echo m >m; git add .; git commit -qm1
+					cd "$1"; git submodule --quiet add "$0" absent; git commit -qm mod; git submodule --quiet deinit -f absent`, t.TempDir(), r.repo)
+				if out, err := setup.CombinedOutput(); err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+				r.pol.Toplevel = ".?submodules=1#x"
+			}
+			if code, err := r.run(t, updateArgs{CI: true}); code != 2 || err != nil || r.state(t) != "old old old" {
+				t.Errorf("%s %s: code %d, err %v, lock %s", feature, submodule, code, err, r.state(t))
+			}
+			if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "nix's experimental feature '"+feature+"' is switched off. No input was blamed or committed; ") || !strings.HasSuffix(got, "add this line at the end of your nix.conf, usually ~/.config/nix/nix.conf: extra-experimental-features = nix-command flakes\n") {
+				t.Errorf("%s %s: summary:\n%s", feature, submodule, got)
+			}
 		}
 	}
 }

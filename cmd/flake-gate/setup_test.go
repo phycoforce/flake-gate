@@ -28,6 +28,7 @@ func TestMain(m *testing.M) {
 			os.Unsetenv(name)
 		}
 	}
+	os.Unsetenv("NIX_CONFIG") // hints depend on it
 	retryPause = time.Millisecond
 	if d, err := time.ParseDuration(os.Getenv("FLAKE_GATE_TEST_GIVE_UP")); err == nil {
 		giveUp = d
