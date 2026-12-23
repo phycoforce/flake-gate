@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,9 +15,11 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/phycoforce/flake-gate/internal/baseline"
@@ -81,7 +84,7 @@ func parseCheckArgs(args []string, errOut io.Writer) (checkArgs, error) {
 	fset.BoolVar(&a.Cold, "cold", false, "plan against a throwaway store, like a fresh CI runner")
 	fset.BoolVar(&a.WriteBaseline, "write-baseline", false, "re-measure the expected-local baseline")
 	fset.StringVar(&a.PolicyPath, "policy", "", "policy JSON path (default: $FLAKE_GATE_POLICY)")
-	fset.StringVar(&a.Repo, "repo", ".", "repository root (flake ref, baseline path, flake.lock are relative to this)")
+	fset.StringVar(&a.Repo, "repo", ".", "directory of the flake, or one below it")
 	fset.StringVar(&a.JSONPath, "json", "", "write a machine-readable result to this file")
 	fset.DurationVar(&a.Wait, "wait", 0, "how long to wait for an outage to pass before exiting 2, for example 15m")
 	if err := fset.Parse(args); err != nil {
@@ -116,9 +119,15 @@ func runCheck(args []string) int {
 
 	// No whole-run deadline: an expired one would mark every unprobed candidate
 	// unserved. Every HTTP call carries its own timeout.
-	code, result := newPatience(a.Wait).judge(context.Background(), executeOptions{
+	ctx, stop := untilStopped()
+	defer stop()
+	code, result := newPatience(a.Wait).judge(ctx, executeOptions{
 		Repo: a.Repo, Cold: a.Cold, WriteBaseline: a.WriteBaseline, Policy: pol, ExtraArgs: a.Extra,
 	})
+	// A reader that leaves early, like head, does not change a finished verdict.
+	if s := (stopped{}); errors.As(context.Cause(ctx), &s) && (s.Signal != syscall.SIGPIPE || result.Reason == interrupted.Reason) {
+		return s.die()
+	}
 
 	if a.JSONPath != "" {
 		if err := writeJSONResult(a.JSONPath, code, result); err != nil {
@@ -138,7 +147,20 @@ func loadPolicy(flagPath, repo string) (policy.Compiled, error) {
 		return policy.Compiled{}, err
 	}
 	pol, err = policy.ApplyEnv(pol, os.Getenv)
-	return pol.WithCommands(checkCommand(flagPath, repo), lockfile.RootNixpkgsBranch(filepath.Join(repo, "flake.lock"))), err
+	flake := besideFlake(repo, pol.Toplevel)
+	if isHere(pol.Toplevel) {
+		pol.Regenerate = pol.WithCommands(checkCommand(seenFrom(flake, flagPath), "."), "").Commands.WriteBaseline
+	}
+	return pol.WithCommands(checkCommand(flagPath, repo), lockfile.RootNixpkgsBranch(filepath.Join(flake, "flake.lock"))), err
+}
+
+// besideFlake is where the baseline and flake.lock are. From a subdirectory,
+// nix uses the flake above it.
+func besideFlake(repo, toplevel string) string {
+	if !isHere(toplevel) {
+		return repo
+	}
+	return cmp.Or(nixexec.FlakeDir(repo), repo)
 }
 
 type executeOptions struct {
@@ -160,21 +182,40 @@ var retryPause = time.Second
 
 // onlyNixCanAsk lists the caches nix is configured with that no policy can name
 // usefully. Without them, what they have would be recorded in the baseline.
-func onlyNixCanAsk(ctx context.Context, opts executeOptions) []string {
-	sources, ok := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+func onlyNixCanAsk(ctx context.Context, opts executeOptions) ([]string, error) {
+	sources, ok, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
 	if !ok {
-		return nil
+		return nil, err
 	}
 	if !opts.Policy.AcceptFlakeConfig {
 		sources.Flake = nil
 	}
 	return slices.DeleteFunc(nixconf.Without(sources.Effective("").Substituters, append(slices.Clone(opts.Policy.Substituters), opts.Policy.OwnCache)),
-		func(s string) bool { return !probe.OffWeb(s) })
+		func(s string) bool { return !probe.OffWeb(s) }), nil
 }
 
 // newProbe asks caches with the passwords nix has for them.
 func newProbe(ctx context.Context, repo string, args []string) *probe.Client {
 	return &probe.Client{RetryPause: retryPause, NetrcFile: func() string { return nixexec.NetrcFile(ctx, repo, args) }}
+}
+
+// interrupted is the result of a check that was stopped. What it found until
+// then is no verdict, because a stopped nix or probe looks like a "no".
+var interrupted = gate.Result{Verdict: gate.CannotJudge, Reason: "interrupted"}
+
+// notRun is the result when nix did not get to its end.
+func notRun(reason string, err error) (int, gate.Result) {
+	res := gate.Result{Verdict: gate.CannotJudge, Reason: reason + err.Error()}
+	next := "re-run it."
+	switch {
+	case errors.Is(err, nixexec.ErrStopped):
+		next = "re-run it. If that does not help, this machine may be short of memory."
+	case errors.Is(err, exec.ErrNotFound):
+		next = "nix has to be on your PATH."
+	}
+	res.Stderr = []string{"?? flake-gate: " + res.Reason, "   nothing was judged; " + next}
+	fmt.Fprintln(os.Stderr, strings.Join(res.Stderr, "\n"))
+	return 2, res
 }
 
 func inCI() bool { v := os.Getenv("CI"); return v != "" && v != "false" && v != "0" }
@@ -184,6 +225,11 @@ func inCI() bool { v := os.Getenv("CI"); return v != "" && v != "false" && v != 
 // cannot-judge one for an infrastructure failure), since --json is written
 // from whatever this returns.
 func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
+	if info, err := os.Stat(cmp.Or(opts.Repo, ".")); err != nil || !info.IsDir() {
+		res := gate.Result{Verdict: gate.CannotJudge, Reason: opts.Repo + " is not a directory", Permanent: true}
+		fmt.Fprintf(os.Stderr, "?? flake-gate: %s\n   nothing was judged; correct --repo.\n", res.Reason)
+		return 2, res
+	}
 	// --cold: a throwaway, read-only-after-build store under a temp
 	// workdir. Cleanup must never change the exit code (a failing cleanup
 	// would replace the real exit status) - so
@@ -213,7 +259,14 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			}
 		}
 		substituters = subOverride
-		subOverride = append(slices.Clone(subOverride), onlyNixCanAsk(ctx, opts)...)
+		more, err := onlyNixCanAsk(ctx, opts)
+		if ctx.Err() != nil {
+			return 2, interrupted
+		}
+		if err != nil {
+			return notRun("", err)
+		}
+		subOverride = append(slices.Clone(subOverride), more...)
 	}
 
 	dryRun := nixexec.DryRunOptions{
@@ -222,22 +275,23 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		SubstitutersOverride: subOverride, ExtraArgs: opts.ExtraArgs,
 	}
 	stderrText, rc, err := nixexec.DryRunPlan(ctx, dryRun)
-	if err != nil {
-		res := gate.Result{Verdict: gate.CannotJudge, Reason: "failed to run nix build --dry-run: " + err.Error()}
-		fmt.Fprintln(os.Stderr, "flake-gate:", res.Reason)
-		return 2, res
+	if ctx.Err() != nil {
+		return 2, interrupted
 	}
 
 	plan := nixplan.Parse(stderrText)
-
-	if opts.Probe == nil {
-		opts.Probe = newProbe(ctx, opts.Repo, opts.ExtraArgs)
-	}
 	if opts.Built == nil {
 		opts.Built = evalBuilds{}
 	}
 	earlier := opts.Built.open()
 	opts.Built.add(plan.EvalBuilds) // first, or a retry would not know of them
+	if err != nil {
+		return notRun("failed to run nix build --dry-run: ", err)
+	}
+
+	if opts.Probe == nil {
+		opts.Probe = newProbe(ctx, opts.Repo, opts.ExtraArgs)
+	}
 	var builtEarlier []string
 	if rc == 0 && earlier {
 		builtEarlier, err = opts.Built.needed(ctx, dryRun, plan.BuildDrvs(), func(ask []probe.Candidate) map[string]bool {
@@ -259,9 +313,10 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		}
 	}
 
+	flake := besideFlake(opts.Repo, opts.Policy.Toplevel)
 	baselinePath := opts.Policy.Baseline
 	if !filepath.IsAbs(baselinePath) {
-		baselinePath = filepath.Join(opts.Repo, baselinePath)
+		baselinePath = filepath.Join(flake, baselinePath)
 	}
 	baselineText := ""
 	b, err := os.ReadFile(baselinePath)
@@ -274,12 +329,13 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		return 2, res
 	}
 
-	lockPath := filepath.Join(opts.Repo, "flake.lock")
+	lockPath := filepath.Join(flake, "flake.lock")
 	var agePtr *int
 	if age, ok := lockfile.RootNixpkgsAgeDays(lockPath); ok {
 		agePtr = &age
 	}
 
+	var configErr error // without it, caches and keys would go unchecked
 	pol := opts.Policy
 	pol.Substituters = substituters // probes and health honor the own-cache exclusion too
 	in := gate.Input{
@@ -288,7 +344,15 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			return nixexec.DerivationShow(ctx, opts.Repo, store, drvs, 300)
 		},
 		NixConfig: func() (nixconf.Sources, bool) {
-			s, ok := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+			s, ok, err := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+			configErr = err
+			if s.NoTrust != "" {
+				if store == "" && !slices.Contains(opts.ExtraArgs, "--store") && !opts.CI && !inCI() {
+					configErr = errors.New(s.NoTrust)
+				} else {
+					fmt.Fprintf(os.Stderr, "-- flake-gate: %s. That matters if a switch goes through one.\n", s.NoTrust)
+				}
+			}
 			if strings.Contains(store, "require-sigs=") {
 				s.NoSigCheck = "FLAKE_GATE_STORE sets require-sigs"
 			}
@@ -308,6 +372,12 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 		BaseURL: opts.Policy.Hydra.URL, Jobset: opts.Policy.Hydra.Jobset, MaxLookups: maxLookups,
 		CheckCommand: opts.Policy.Commands.HydraCheck, RetryPause: retryPause,
 	}, in)
+	if ctx.Err() != nil {
+		return 2, interrupted
+	}
+	if configErr != nil {
+		return notRun("", configErr)
+	}
 
 	opts.Built.settle(result.Settled)
 
@@ -320,10 +390,17 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	// that final point (never on an early cannot-judge/violation return),
 	// so that's exactly the signal for "there is something to write".
 	// An empty plan measured nothing, so nothing is written.
-	if opts.WriteBaseline && result.Summary != "" && (plan.HeaderCount > 0 || result.Counts.Build > 0) {
+	if opts.WriteBaseline && result.Summary != "" && plan.HeaderCount == 0 && result.Counts.Build == 0 {
+		result.Verdict, result.Reason, result.Permanent = gate.CannotJudge, "no baseline was written, because everything is built on this machine", true
+		fmt.Fprintf(os.Stderr, "?? flake-gate: %s\n   add --cold to measure as if nothing was.\n", result.Reason)
+		return 2, result
+	} else if opts.WriteBaseline && result.Summary != "" {
 		rev, _ := lockfile.RootNixpkgsRev12(lockPath)
 		if err := writeBaselineFile(baselinePath, baselineText, result.MeasuredUnserved, opts.Policy, rev); err != nil {
-			fmt.Fprintln(os.Stderr, "flake-gate: writing baseline:", err)
+			// Not 0 or 1, which a script would take for a new baseline.
+			result.Verdict, result.Reason, result.Permanent = gate.CannotJudge, "the baseline was not written: "+err.Error(), true
+			fmt.Fprintf(os.Stderr, "?? flake-gate: %s\n   make sure that this file can be written, or change \"baseline\" in the policy.\n", result.Reason)
+			return 2, result
 		}
 		for _, v := range result.NotMeasured {
 			fmt.Printf("   NOT recorded: %s - waiting fixes it (hydra: %s - %s)\n", v.Pname, v.HydraClass, v.HydraDetail)
@@ -354,13 +431,25 @@ func cleanupCold(workdir string) {
 	_ = os.RemoveAll(workdir)
 }
 
+// writeText is replaced by tests that need a full disk.
+var writeText = func(path, text string) error { return os.WriteFile(path, []byte(text), 0o644) }
+
 // writeBaselineFile merges and writes the baseline file, then prints the
 // "written"/"newly tolerated" lines (plain stdout, not stderr).
 func writeBaselineFile(path, existingText string, measured []string, pol policy.Compiled, rev string) error {
 	isBlocked := func(p string) bool { _, blocked := policy.MatchBlock(pol.Block, p); return blocked }
 	kept, added := baseline.Merge(existingText, measured, isBlocked)
-	text := baseline.Render(baseline.Header(time.Now().UTC().Format("2006-01-02"), rev, pol.Commands.WriteBaseline), kept)
-	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+	text := baseline.Render(baseline.Header(time.Now().UTC().Format("2006-01-02"), rev, cmp.Or(pol.Regenerate, pol.Commands.WriteBaseline)), kept)
+	_, missing := os.Stat(path)
+	if err := writeText(path, text); err != nil {
+		// Half a name could tolerate another package.
+		if now, readErr := os.ReadFile(path); errors.Is(missing, fs.ErrNotExist) && readErr == nil {
+			if real, err := filepath.EvalSymlinks(path); err == nil {
+				_ = os.Remove(real)
+			}
+		} else if string(now) != existingText && writeText(path, existingText) != nil {
+			err = fmt.Errorf("%w, and what is left of it is not complete", err)
+		}
 		return err
 	}
 	fmt.Printf(">> flake-gate: baseline written to %s (%d pnames, merged).\n", path, len(kept))

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs `flake-gate check` on tests/flake under several Nix and Lix versions,
-# and `flake-gate update` on a flake that imports from a package.
+# and `flake-gate update` on a flake that imports from a package. Then a local
+# update has to keep the user's access tokens, and a stopped Nix is no verdict.
 # Their plan and derivation formats differ; the answer must not.
 #
 # Usage: tests/nix-versions.sh <flake-gate binary>
@@ -83,16 +84,27 @@ commit() {
   git -C "$1" -c user.name=test -c user.email=test@localhost -c commit.gpgsign=false commit --quiet --message=test
 }
 
+# Takes long enough to evaluate that Nix can be stopped meanwhile.
+mkdir "$work/slow" "$work/bin"
+cat >"$work/slow/flake.nix" <<'EOF'
+{ outputs = _: { x = let l = builtins.genList (n: n) 10000; in builtins.foldl' (a: _: builtins.foldl' (b: c: b + c) a l) 0 l; }; }
+EOF
+echo '{"toplevel": "path:.#x"}' >"$work/slow/policy.json"
+printf '#!/bin/sh\necho borrowed\n' >"$work/bin/gh"
+chmod +x "$work/bin/gh"
+
 failed=0
 for spec in "${versions[@]}"; do
   nix="$(nix build "$spec^out" --no-link --print-out-paths --max-jobs 0)"
   version="$("$nix/bin/nix" --version | sed -n 1p)"
   rc=0
-  PATH="$nix/bin:$PATH" "$gate" check --cold --repo flake --policy flake/policy.json --json "$work/result.json" \
+  # CI often sets FORCE_COLOR, and Lix knows log-format. Either could hide what
+  # Nix says, and then nothing would check the signatures.
+  PATH="$nix/bin:$PATH" FORCE_COLOR=1 CLICOLOR_FORCE=1 NIX_CONFIG="log-format = internal-json" "$gate" check --cold --repo flake --policy flake/policy.json --json "$work/result.json" \
     >"$work/log" 2>&1 || rc=$?
   jq -S '{verdict, counts: (.counts | del(.fetched)), violations: [.violations[] | {pname, kind, system}], tolerated, trivial}' \
     "$work/result.json" >"$work/got.json" || true
-  if [ "$rc" -eq 1 ] && diff -u expected.json "$work/got.json"; then
+  if [ "$rc" -eq 1 ] && diff -u expected.json "$work/got.json" && ! grep "signatures were not checked" "$work/log"; then
     echo "ok    $version"
   else
     echo "FAIL  $version (exit $rc)"
@@ -110,6 +122,38 @@ for spec in "${versions[@]}"; do
   else
     echo "FAIL  $version, import from a package (exit $rc)"
     tail -n 40 "$work/log"
+    failed=1
+  fi
+
+  echo '{ outputs = _: { new = 2; }; }' >"$work/flakes/unrelated/flake.nix"
+  commit "$work/flakes/unrelated"
+  jq --arg run "nix config show access-tokens >'$work/tokens'" '.update.checks = [{name: "tokens", run: $run}]' \
+    "$work/flakes/system/policy.json" >"$work/tokens.json"
+  rm -f "$work/tokens"
+  rc=0
+  PATH="$work/bin:$nix/bin:$PATH" NIX_CONFIG="access-tokens = gitlab.example=own" "$gate" update \
+    --repo "$work/flakes/system" --policy "$work/tokens.json" unrelated >"$work/log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] && grep -q gitlab.example=own "$work/tokens" && grep -q github.com=borrowed "$work/tokens"; then
+    echo "ok    $version, access tokens"
+  else
+    echo "FAIL  $version, access tokens (exit $rc)"
+    tail -n 20 "$work/log"
+    failed=1
+  fi
+
+  rc=0
+  PATH="$nix/bin:$PATH" "$gate" check --repo "$work/slow" --policy "$work/slow/policy.json" >"$work/log" 2>&1 &
+  sleep 1
+  for _ in {1..100}; do
+    if pkill -TERM -P $!; then break; fi
+    sleep 0.1
+  done
+  wait $! || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "ok    $version, stopped"
+  else
+    echo "FAIL  $version, stopped (exit $rc)"
+    tail -n 20 "$work/log"
     failed=1
   fi
 done

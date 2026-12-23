@@ -5,6 +5,7 @@ package nixexec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -14,10 +15,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/phycoforce/flake-gate/internal/nixconf"
@@ -28,8 +32,8 @@ import (
 // --no-write-lock-file --option narinfo-cache-positive-ttl 3600
 // --option narinfo-cache-negative-ttl <seconds this has been running>
 // [--store X] [--option accept-flake-config false
-// --option substituters "<space-joined>"] [extra args] --log-format raw
-// --option eval-cache false, stdin=/dev/null.
+// --option substituters "<space-joined>"] [extra args]
+// --option eval-cache false --log-format raw, stdin=/dev/null.
 type DryRunOptions struct {
 	Dir      string
 	Toplevel string
@@ -50,16 +54,81 @@ type DryRunOptions struct {
 	ExtraArgs []string
 }
 
+// stopTime is how long nix gets to stop by itself, and signalTime how long the
+// signal that stopped it may take to end the context as well.
+var stopTime, signalTime = 5 * time.Second, time.Second
+
+// ErrStopped is a nix that something stopped, so its exit code means nothing.
+var ErrStopped = errors.New("nix was stopped")
+
+var (
+	// At the start of a line, unlike in a trace or in the log of a builder.
+	reError = regexp.MustCompile(`(?m)^\s*(?:shutting down\x1b\[K)?error: (.*)$`)
+	// How nix says that it was stopped, with the exit code of a broken flake.
+	reStopped = regexp.MustCompile(`^(interrupted by (the )?user|interrupted daemon connection|\w+ of '[^']*' was interrupted)$`)
+)
+
+// command is a nix that is asked to stop when the context ends, so that it
+// deletes what it was building. A git or ssh it started may hold its output for
+// longer, and is not waited for.
+func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "nix", args...)
+	cmd.Dir = dir
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = stopTime
+	// Nix stops even at a signal that is ignored, as with nohup, so it must not get one.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: signal.Ignored(syscall.SIGHUP) || signal.Ignored(syscall.SIGINT)}
+	return cmd
+}
+
+// readable is a command whose output is parsed. Some versions use colour even
+// into a pipe if FORCE_COLOR is set, and Lix has a setting for the format.
+func readable(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := command(ctx, dir, append(slices.Clone(args), "--log-format", "raw")...)
+	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	return cmd
+}
+
+// outcome is what the error of a finished nix means. said is its stderr.
+func outcome(ctx context.Context, err error, said string) error {
+	exitErr, ran := err.(*exec.ExitError)
+	switch errs := reError.FindAllStringSubmatch(said, -1); {
+	case errors.Is(err, exec.ErrWaitDelay): // only something it started still has its stderr
+		return nil
+	case !ran:
+		return err
+	case !exitErr.Exited():
+		err = fmt.Errorf("%w (%w)", ErrStopped, err)
+	case len(errs) > 0 && reStopped.MatchString(errs[len(errs)-1][1]):
+		err = ErrStopped
+	default:
+		return err
+	}
+	select { // Ctrl-C reaches nix as well, and it may be faster
+	case <-ctx.Done():
+	case <-time.After(signalTime):
+	}
+	return err
+}
+
+// output is outcome for a nix whose stdout matters.
+func output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+	out, err := cmd.Output()
+	var failed *exec.ExitError
+	if errors.As(err, &failed) {
+		return out, outcome(ctx, err, string(failed.Stderr))
+	}
+	return out, outcome(ctx, err, "")
+}
+
 // DryRunPlan runs the dry-run build and returns its stderr (the plan text),
-// nix's exit code, and a Go error only for a failure to even start nix.
+// nix's exit code, and a Go error if nix did not start or was stopped. What it
+// said until then is returned even so.
 // Stdin is left nil, which Go connects to the null device - load-bearing in
 // --write-baseline mode, where nix would otherwise prompt y/N on a tty for
 // nixConfig settings and a stray newline could re-admit an excluded cache.
 func DryRunPlan(ctx context.Context, opts DryRunOptions) (stderr string, exitCode int, err error) {
-	cmd := exec.CommandContext(ctx, "nix", dryRunArgs(opts)...)
-	cmd.Dir = opts.Dir
-	// The plan is parsed, and Lix obeys FORCE_COLOR even into a pipe.
-	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	cmd := readable(ctx, opts.Dir, dryRunArgs(opts)...)
 	if len(opts.SubstitutersOverride) > 0 {
 		// nix applies the trust it saved in trusted-settings.json even with
 		// accept-flake-config off, re-adding the cache being excluded.
@@ -72,14 +141,15 @@ func DryRunPlan(ctx context.Context, opts DryRunOptions) (stderr string, exitCod
 	}
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
-	runErr := cmd.Run()
-	if runErr == nil {
-		return errBuf.String(), 0, nil
-	}
-	if exitErr, ok := runErr.(*exec.ExitError); ok {
+	err = cmd.Run()
+	err = outcome(ctx, err, errBuf.String())
+	if exitErr, ok := err.(*exec.ExitError); ok {
 		return errBuf.String(), exitErr.ExitCode(), nil
 	}
-	return errBuf.String(), -1, runErr
+	if err != nil {
+		return errBuf.String(), -1, err
+	}
+	return errBuf.String(), 0, nil
 }
 
 // Evaluate plans again, so verbosely that nix names every derivation. The two
@@ -109,22 +179,39 @@ func dryRunArgs(opts DryRunOptions) []string {
 		args = append(args, "--option", "accept-flake-config", "false",
 			"--option", "substituters", strings.Join(opts.SubstitutersOverride, " "))
 	}
-	// Last, so that nothing wins over them: another format hides the plan, and a
-	// cached evaluation hides what it once built.
-	return append(append(args, opts.ExtraArgs...), "--log-format", "raw", "--option", "eval-cache", "false")
+	// Last, so that nothing wins over it: a cached evaluation hides what it once
+	// built.
+	return append(append(args, opts.ExtraArgs...), "--option", "eval-cache", "false")
+}
+
+// saying adds what nix said last to its exit code.
+func saying(err error) error {
+	var failed *exec.ExitError
+	if errors.As(err, &failed) {
+		if errs := reError.FindAllStringSubmatch(string(failed.Stderr), -1); len(errs) > 0 {
+			return fmt.Errorf("%w, %s", err, nixconf.WithoutPasswords(errs[len(errs)-1][1]))
+		}
+	}
+	return err
 }
 
 // ConfigSources asks nix, and the flake in dir or above it, for everything
 // that decides which caches and keys nix goes by. ok is false when nix does
-// not say. elsewhere: the toplevel is another flake than that one. args are
-// what nix build gets besides.
-func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string) (s nixconf.Sources, ok bool) {
+// not say, and err is set when it might if asked again. elsewhere: the toplevel
+// is another flake than that one. args are what nix build gets besides.
+func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string) (s nixconf.Sources, ok bool, err error) {
+	stopped := func(err error) error {
+		if errors.Is(err, ErrStopped) {
+			return fmt.Errorf("cannot tell which caches nix uses: %w", err)
+		}
+		return nil
+	}
 	var raw map[string]struct {
 		Value any `json:"value"`
 	}
 	show := append([]string{"config", "show", "--json"}, settingsIn(args)...)
 	if err := nixJSON(ctx, dir, nil, &raw, show...); err != nil {
-		return s, false
+		return s, false, stopped(err)
 	}
 	lists := func() nixconf.Settings {
 		l := nixconf.Settings{}
@@ -141,15 +228,21 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 	var info struct {
 		Trusted any `json:"trusted"` // true, 1, or null for unknown
 	}
-	err := nixJSON(ctx, dir, nil, &info, "store", "info", "--json")
-	if err != nil { // Lix still calls it ping
+	err = nixJSON(ctx, dir, nil, &info, "store", "info", "--json")
+	if err != nil && !errors.Is(err, ErrStopped) { // Lix still calls it ping
 		err = nixJSON(ctx, dir, nil, &info, "store", "ping", "--json")
+	}
+	if errors.Is(err, ErrStopped) {
+		return s, false, stopped(err)
+	}
+	if err != nil { // it may be restarting, or there is none
+		s.NoTrust = "cannot tell whether the nix daemon trusts this user: " + saying(err).Error()
 	}
 	if err == nil && (info.Trusted == false || info.Trusted == 0.0) {
 		s.Untrusted = true
 		raw = nil
 		if err := nixJSON(ctx, dir, []string{"NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="}, &raw, show...); err != nil {
-			return s, false
+			return s, false, stopped(err)
 		}
 		s.Daemon = lists()
 		s.RequireSigs, _ = raw["require-sigs"].Value.(bool)
@@ -166,10 +259,10 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		}
 	}
 
-	flake := flakeDir(dir)
+	flake := FlakeDir(dir)
 	if elsewhere || flake == "" {
 		s.FlakeUnknown, s.NoSigCheck = true, "the toplevel is not the flake in this directory"
-		return s, true
+		return s, true, nil
 	}
 	// Imported, not evaluated as a flake, which would fetch its inputs.
 	var conf map[string]any
@@ -185,21 +278,26 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 		}
 	case errors.As(err, &failed) && strings.Contains(string(failed.Stderr), "attribute 'nixConfig'"):
 		// It has none.
+	case errors.Is(err, ErrStopped):
+		return s, false, stopped(err)
 	default:
 		s.FlakeUnknown, s.NoSigCheck = true, "the flake's nixConfig cannot be read"
 	}
-	return s, true
+	return s, true, nil
 }
 
 // NetrcFile is where nix looks for passwords, "" if it does not say.
 func NetrcFile(ctx context.Context, dir string, args []string) string {
-	cmd := exec.CommandContext(ctx, "nix", append([]string{"config", "show", "netrc-file"}, settingsIn(args)...)...)
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
+	for range 3 { // the answer is kept, so it must not be missing because nix was stopped
+		out, err := output(ctx, readable(ctx, dir, append([]string{"config", "show", "netrc-file"}, settingsIn(args)...)...))
+		if err == nil {
+			return strings.TrimSpace(string(out))
+		}
+		if !errors.Is(err, ErrStopped) || ctx.Err() != nil {
+			break
+		}
 	}
-	return strings.TrimSpace(string(out))
+	return ""
 }
 
 // settingsIn picks what changes caches or signatures from nix build arguments.
@@ -236,21 +334,28 @@ func publicKey(file string) (string, error) {
 	return name + ":" + base64.StdEncoding.EncodeToString(ed25519.PrivateKey(raw).Public().(ed25519.PublicKey)), nil
 }
 
-// flakeDir finds the flake.nix nix would use from dir, "" if there is none.
-func flakeDir(dir string) string {
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return ""
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "flake.nix")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
+// FlakeDir finds the flake.nix nix would use from dir, "" if there is none. Like
+// nix, it does not leave a git repository or a file system.
+func FlakeDir(dir string) string {
+	dir = cmp.Or(dir, ".")
+	device := func(info os.FileInfo) uint64 { return uint64(info.Sys().(*syscall.Stat_t).Dev) }
+	var start os.FileInfo
+	for up := dir; ; up += "/.." { // not Join: the parent of a symlink is not the one in its path
+		here, err := os.Stat(up)
+		above, err2 := os.Stat(up + "/..")
+		if err != nil || err2 != nil || up != dir && os.SameFile(here, above) { // nix leaves / out
 			return ""
 		}
-		dir = parent
+		if _, err := os.Lstat(up + "/flake.nix"); err == nil {
+			real, _ := filepath.EvalSymlinks(up)
+			return real
+		}
+		if up == dir {
+			start = here
+		}
+		if _, err := os.Lstat(up + "/.git"); err == nil || device(here) != device(start) {
+			return ""
+		}
 	}
 }
 
@@ -274,12 +379,9 @@ func words(v any) ([]string, bool) {
 }
 
 func nixJSON(ctx context.Context, dir string, env []string, v any, args ...string) error {
-	cmd := exec.CommandContext(ctx, "nix", args...)
-	cmd.Dir = dir
-	if env != nil {
-		cmd.Env = append(os.Environ(), env...)
-	}
-	out, err := cmd.Output()
+	cmd := readable(ctx, dir, args...)
+	cmd.Env = append(cmd.Env, env...)
+	out, err := output(ctx, cmd)
 	if err != nil {
 		return err
 	}
@@ -287,7 +389,8 @@ func nixJSON(ctx context.Context, dir string, env []string, v any, args ...strin
 }
 
 // FlakeUpdate moves inputs of dir's flake.lock to their tips, copying nix's
-// output to log and returning it. toplevel is what the lock is for.
+// output to log once it is done, and returning it. toplevel is what the lock is
+// for.
 func FlakeUpdate(ctx context.Context, dir, toplevel string, inputs []string, acceptFlakeConfig bool, log io.Writer) (string, error) {
 	args := append([]string{"flake", "update"}, inputs...)
 	// Locking reads the flake too, so it needs the submodules as well.
@@ -298,12 +401,11 @@ func FlakeUpdate(ctx context.Context, dir, toplevel string, inputs []string, acc
 		args = append(args, "--accept-flake-config")
 	}
 	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, "nix", args...)
-	cmd.Dir = dir
-	cmd.Stdout = io.MultiWriter(log, &out)
-	cmd.Stderr = cmd.Stdout
+	cmd := readable(ctx, dir, args...)
+	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
-	return out.String(), err
+	_, _ = log.Write(out.Bytes()) // not meanwhile: a log that blocks or fails is not nix's fault
+	return out.String(), outcome(ctx, err, out.String())
 }
 
 // FlakeMetadata reports whether nix can read the flake of toplevel at all.
@@ -316,9 +418,8 @@ func FlakeMetadata(ctx context.Context, dir, toplevel string, acceptFlakeConfig 
 	if acceptFlakeConfig {
 		args = append(args, "--accept-flake-config")
 	}
-	cmd := exec.CommandContext(ctx, "nix", args...)
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := readable(ctx, dir, args...).CombinedOutput()
+	if err = outcome(ctx, err, string(out)); err != nil {
 		return fmt.Errorf("nix %s: %w\n%s", strings.Join(args, " "), err, bytes.TrimSpace(out))
 	}
 	return nil
@@ -330,10 +431,10 @@ func BuildToplevel(ctx context.Context, dir, toplevel string, acceptFlakeConfig 
 	if acceptFlakeConfig {
 		args = append(args, "--accept-flake-config")
 	}
-	cmd := exec.CommandContext(ctx, "nix", args...)
-	cmd.Dir = dir
+	cmd := command(ctx, dir, args...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+	err := cmd.Run()
+	return outcome(ctx, err, "")
 }
 
 // DerivationShow runs `nix derivation show` over a batch of drv paths,
@@ -354,9 +455,7 @@ func DerivationShow(ctx context.Context, dir, store string, drvPaths []string, b
 			args = append(args, "--store", store)
 		}
 		args = append(args, drvPaths[i:end]...)
-		cmd := exec.CommandContext(ctx, "nix", args...)
-		cmd.Dir = dir
-		out, err := cmd.Output()
+		out, err := output(ctx, readable(ctx, dir, args...))
 		if err != nil {
 			return nil, err
 		}

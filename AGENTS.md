@@ -30,6 +30,7 @@ a time, then in combinations. After a pass it runs the repository's own checks.
 - `cmd/flake-gate`: the commands, and the I/O around the gate
   - `evalbuilds.go`: packages Nix built while evaluating, kept for a whole run
   - `hints.go`: the commands that messages suggest
+  - `signals.go`: Ctrl-C and the like, so that temporary files are deleted
   - `wait.go`: `--wait`, for outages
 - `internal/gate`: the decision, from nix output that was already captured.
   `logins.go` works out who lacks the password of a cache.
@@ -80,12 +81,15 @@ Most wrong passes so far came from one of these.
   key it does not trust.
 - A daemon that does not trust the user ignores their caches and passwords.
   `--cold` does not go through the daemon, but a switch does.
+- Ctrl-C reaches Nix too. It then exits 1, as it does for a broken flake.
 - Wording and formats differ between versions, and between Nix and Lix.
+  `FORCE_COLOR` and a setting in `nix.conf` can change them too.
 
 ## Releases
 
 The version is in `nix/package.nix` and in every `vX.Y.Z` in `README.md`,
-except the one under Origin. Releases are immutable, so check both before you
-tag. The notes say what may change for users.
+except the one under Origin. Merge, wait for CI on `main` to pass, then tag.
+Releases are immutable, so check the version in both files before that. The
+notes say what may change for users.
 [den-nix](https://github.com/phycoforce/den-nix) pins a release and is the first
 real user of each one.

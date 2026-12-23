@@ -36,7 +36,7 @@ func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Re
 		if !first { // a slow cache makes looking again slow, and that is waiting too
 			p.left = max(0, p.left-time.Since(start))
 		}
-		if res.Verdict != gate.CannotJudge || res.Permanent || p.left < p.pause {
+		if res.Verdict != gate.CannotJudge || res.Permanent || p.left < p.pause || ctx.Err() != nil {
 			return code, res
 		}
 		fmt.Fprintf(os.Stderr, "?? flake-gate: %s - waiting up to %s for that to pass\n", res.Reason, p.left)

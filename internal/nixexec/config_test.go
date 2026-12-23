@@ -5,12 +5,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/phycoforce/flake-gate/internal/nixconf"
 )
@@ -54,19 +57,19 @@ func TestConfigSources(t *testing.T) {
 		"trusted":            {top, conf, flake, `{"trusted":true}`, false, nixconf.Sources{Client: client, RequireSigs: true, Flake: asks}},
 		"below the flake":    {sub, conf, flake, `{"trusted":1}`, false, nixconf.Sources{Client: client, RequireSigs: true, Flake: asks}},
 		"nix does not say":   {top, conf, "", `{"trusted":null}`, false, nixconf.Sources{Client: client, RequireSigs: true}},
-		"another flake":      {top, conf, flake, "", true, nixconf.Sources{Client: client, RequireSigs: true, FlakeUnknown: true, NoSigCheck: "the toplevel is not the flake in this directory"}},
-		"no flake here":      {t.TempDir(), conf, flake, "", false, nixconf.Sources{Client: client, RequireSigs: true, FlakeUnknown: true, NoSigCheck: "the toplevel is not the flake in this directory"}},
+		"another flake":      {top, conf, flake, `{}`, true, nixconf.Sources{Client: client, RequireSigs: true, FlakeUnknown: true, NoSigCheck: "the toplevel is not the flake in this directory"}},
+		"no flake here":      {t.TempDir(), conf, flake, `{}`, false, nixconf.Sources{Client: client, RequireSigs: true, FlakeUnknown: true, NoSigCheck: "the toplevel is not the flake in this directory"}},
 		"untrusted, old nix": {top, conf, flake, `{"trusted":0}`, false, nixconf.Sources{Client: client, Untrusted: true, Daemon: nixconf.Settings{"substituters": {"https://d"}}, Flake: asks}},
 		"untrusted":          {top, conf, flake, `{"trusted":false}`, false, nixconf.Sources{Client: client, Untrusted: true, Daemon: nixconf.Settings{"substituters": {"https://d"}}, Flake: asks}},
 	} {
 		stub(t, c.conf, daemon, c.flake, c.store)
-		if got, ok := ConfigSources(context.Background(), c.dir, c.elsewhere, nil); !ok || !reflect.DeepEqual(got, c.want) {
+		if got, ok, err := ConfigSources(context.Background(), c.dir, c.elsewhere, nil); err != nil || !ok || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s:\ngot  %+v, %v\nwant %+v", name, got, ok, c.want)
 		}
 	}
 	for _, bad := range []string{"", "not json"} {
 		stub(t, bad, "", "", "")
-		if _, ok := ConfigSources(context.Background(), top, false, nil); ok {
+		if _, ok, _ := ConfigSources(context.Background(), top, false, nil); ok {
 			t.Errorf("%q: ok", bad)
 		}
 	}
@@ -85,13 +88,13 @@ func TestConfigSources_KeysNixSignsWith(t *testing.T) {
 	conf := func(f string) string {
 		return `{"trusted-public-keys":{"value":["a-1:x"]},"secret-key-files":{"value":["` + f + `"]},"require-sigs":{"value":true}}`
 	}
-	stub(t, conf(file), "", "", "")
-	s, _ := ConfigSources(context.Background(), top, false, nil)
+	stub(t, conf(file), "", "", `{}`)
+	s, _, _ := ConfigSources(context.Background(), top, false, nil)
 	if want := []string{"a-1:x", "mine-1:" + base64.StdEncoding.EncodeToString(pub)}; !slices.Equal(s.Client["trusted-public-keys"], want) || s.NoSigCheck != "" {
 		t.Errorf("got %q, %q", s.Client["trusted-public-keys"], s.NoSigCheck)
 	}
-	stub(t, conf(file+".gone"), "", "", "")
-	if s, _ := ConfigSources(context.Background(), top, false, nil); s.NoSigCheck == "" {
+	stub(t, conf(file+".gone"), "", "", `{}`)
+	if s, _, _ := ConfigSources(context.Background(), top, false, nil); s.NoSigCheck == "" {
 		t.Error("an unreadable key must switch the check off, and say so")
 	}
 }
@@ -101,8 +104,8 @@ func TestConfigSources_UnreadableNixConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(top, "flake.nix"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stub(t, `{"substituters":{"value":["https://a"]}}`, "", "not json", "")
-	if s, ok := ConfigSources(context.Background(), top, false, nil); !ok || !s.FlakeUnknown || s.NoSigCheck == "" {
+	stub(t, `{"substituters":{"value":["https://a"]}}`, "", "not json", `{}`)
+	if s, ok, _ := ConfigSources(context.Background(), top, false, nil); !ok || !s.FlakeUnknown || s.NoSigCheck == "" {
 		t.Errorf("got %+v, %v", s, ok)
 	}
 }
@@ -122,7 +125,7 @@ func TestConfigSources_AsksLixWhoIsTrusted(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if s, ok := ConfigSources(context.Background(), dir, true, nil); !ok || !s.Untrusted {
+	if s, ok, _ := ConfigSources(context.Background(), dir, true, nil); !ok || !s.Untrusted {
 		t.Errorf("got %+v, %v, want an untrusted user", s, ok)
 	}
 }
@@ -133,7 +136,90 @@ func TestNetrcFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if got := NetrcFile(context.Background(), dir, []string{"--impure", "--option", "netrc-file", "/n"}); got != "/config show netrc-file --option netrc-file /n" {
+	if got := NetrcFile(context.Background(), dir, []string{"--impure", "--option", "netrc-file", "/n"}); got != "/config show netrc-file --option netrc-file /n --log-format raw" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// The daemon may be restarting. A user it does not trust would pass for trusted.
+func TestConfigSources_ADaemonThatIsNotThereIsNoAnswer(t *testing.T) {
+	dir := t.TempDir()
+	stub := "#!/bin/sh\n[ \"$1\" != store ] || { echo \"error: cannot connect to socket\" >&2; exit 1; }\necho '{}'\n"
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if s, ok, err := ConfigSources(context.Background(), t.TempDir(), false, nil); !ok || err != nil || !strings.HasSuffix(s.NoTrust, "trusts this user: exit status 1, cannot connect to socket") {
+		t.Errorf("got %+v, %v, %v", s, ok, err)
+	}
+}
+
+// Some versions obey FORCE_COLOR even into a pipe, and then nothing is recognized.
+func TestReadable_NixAlwaysAnswersInPlainText(t *testing.T) {
+	dir := t.TempDir()
+	stub := "#!/bin/sh\ncase \"$NO_COLOR $*\" in 1*\"--log-format raw\") ;; *) false ;; esac || echo \"$*\" >>'" + dir + "/coloured'\ncase \"$1\" in config|store|eval) echo '{\"trusted\":false}' ;; esac\n"
+	for name, data := range map[string]string{"nix": stub, "flake.nix": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("NO_COLOR", "")
+	ctx := context.Background()
+	_, _, errs := DryRunPlan(ctx, DryRunOptions{Dir: dir})
+	_, _, err := ConfigSources(ctx, dir, false, nil)
+	errs = errors.Join(errs, err, FlakeMetadata(ctx, dir, ".#x", false))
+	_, err = FlakeUpdate(ctx, dir, ".#x", nil, false, io.Discard)
+	errs = errors.Join(errs, err)
+	_, err = DerivationShow(ctx, dir, "", []string{"x"}, 0)
+	if errs = errors.Join(errs, err); errs != nil {
+		t.Error(errs)
+	}
+	NetrcFile(ctx, dir, nil)
+	if got, err := os.ReadFile(dir + "/coloured"); err == nil {
+		t.Errorf("in colour, or in any format:\n%s", got)
+	}
+}
+
+// Going on without an answer would skip the check of caches and keys.
+func TestConfigSources_AStoppedNixIsNoAnswer(t *testing.T) {
+	top := t.TempDir()
+	if err := os.WriteFile(filepath.Join(top, "flake.nix"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer func(d time.Duration) { signalTime = d }(signalTime)
+	signalTime = time.Millisecond
+	for _, call := range []string{"config show", "store info", "daemon config", "eval --json"} {
+		for _, stop := range []string{"kill -KILL $$", "echo 'error: interrupted by the user' >&2; exit 1"} {
+			dir := t.TempDir()
+			stub := `#!/bin/sh
+call="$1 $2"
+[ "$NIX_USER_CONF_FILES" != /dev/null ] || call="daemon config"
+if [ "$call" = "` + call + `" ]; then ` + stop + `; fi
+case "$call" in "store info") echo '{"trusted":false}' ;; *) echo '{}' ;; esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if _, ok, err := ConfigSources(context.Background(), top, false, nil); ok || !errors.Is(err, ErrStopped) {
+				t.Errorf("%s, %s: ok %v, err %v", call, stop, ok, err)
+			}
+		}
+	}
+}
+
+// The answer is kept for the whole run.
+func TestNetrcFile_AsksAgainWhenNixWasStopped(t *testing.T) {
+	defer func(d time.Duration) { signalTime = d }(signalTime)
+	signalTime = time.Millisecond
+	dir := t.TempDir()
+	stub := "#!/bin/sh\n[ -e '" + dir + "/asked' ] || { touch '" + dir + "/asked'; kill -KILL $$; }\necho /n\n"
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if got := NetrcFile(context.Background(), dir, nil); got != "/n" {
 		t.Errorf("got %q", got)
 	}
 }

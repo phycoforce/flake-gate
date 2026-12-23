@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -12,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -52,7 +52,7 @@ func parseUpdateArgs(args []string, errOut io.Writer) (updateArgs, error) {
 	fset.BoolVar(&a.CI, "ci", false, "also run the policy's ciOnly checks, and write flake-update-summary.md, commit-message.txt and $GITHUB_OUTPUT")
 	fset.BoolVar(&a.Build, "build", false, "really build the system before accepting the new lock")
 	fset.StringVar(&a.PolicyPath, "policy", "", "policy JSON path (default: $FLAKE_GATE_POLICY)")
-	fset.StringVar(&a.Repo, "repo", ".", "directory of the flake, inside a git repository")
+	fset.StringVar(&a.Repo, "repo", ".", "directory of the flake, or one below it, inside a git repository")
 	fset.StringVar(&a.Out, "out", os.Getenv("RUNNER_TEMP"), "directory for the --ci files (default: $RUNNER_TEMP)")
 	fset.DurationVar(&a.Wait, "wait", -1, "how long to wait in total for outages to pass before exiting 2 (default: 15m with --ci, otherwise 0)")
 	if err := fset.Parse(args); err != nil {
@@ -88,14 +88,15 @@ func runUpdate(args []string) int {
 		fmt.Fprintln(os.Stderr, "flake-gate:", err)
 		return 1
 	}
-	// SIGPIPE: left alone it kills the process before the scratch copy is gone.
-	signals := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE}
-	if !signal.Ignored(syscall.SIGHUP) { // nohup
-		signals = append(signals, syscall.SIGHUP)
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), signals...)
+	ctx, stop := untilStopped()
 	defer stop()
 	code, err := executeUpdate(ctx, a, pol)
+	if s := (stopped{}); err != nil && errors.As(context.Cause(ctx), &s) {
+		if !errors.Is(err, context.Canceled) {
+			fmt.Fprintf(os.Stderr, "!! flake-update: %v\n", err)
+		}
+		return s.die()
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "!! flake-update: %v\n", err)
 		return 1
@@ -107,6 +108,11 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 	if !isHere(pol.Toplevel) {
 		return 1, fmt.Errorf("the toplevel %q is not the flake in the current directory, so update would judge that one instead of its copy - write it as .#attribute or .?submodules=1#attribute", pol.Toplevel)
 	}
+	flake := nixexec.FlakeDir(a.Repo)
+	if flake == "" {
+		return 1, fmt.Errorf("there is no flake.nix in %s, or above it in the same git repository", cmp.Or(a.Repo, "."))
+	}
+	a.Repo = flake
 	// A git hook exports these, and they would point every git and nix call
 	// made in the scratch copy back at the real repository.
 	for _, name := range []string{
@@ -127,7 +133,7 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 	}
 	// The real file, tracked or not: the scratch copy only has tracked ones.
 	if !filepath.IsAbs(pol.Baseline) {
-		repo, err := filepath.Abs(a.Repo)
+		repo, err := realPath(a.Repo)
 		if err != nil {
 			return 1, err
 		}
@@ -141,13 +147,13 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait), probe: newProbe(ctx, scratch.Dir, nil), built: evalBuilds{}}
 	pins, err := c.Pins()
 	if errors.Is(err, fs.ErrNotExist) {
-		return 1, errors.New("flake.lock is missing or not tracked by git - run: nix flake lock && git add flake.lock")
+		return 1, fmt.Errorf("flake.lock is missing or not tracked by git - run: %snix flake lock && git add flake.lock", goTo(a.Repo))
 	}
 	if err != nil {
 		return 1, err
 	}
 	if len(scratch.Absent) > 0 {
-		if err := c.readableOnceChanged(ctx); err != nil {
+		if err := c.readableOnceChanged(ctx, a.Repo); err != nil {
 			return 1, err
 		}
 	}
@@ -187,7 +193,13 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 		if a.Build {
 			fmt.Println(">> flake-update: real build (requested with --build)")
 			if err := nixexec.BuildToplevel(ctx, scratch.Dir, pol.Toplevel, pol.AcceptFlakeConfig); err != nil {
-				return 1, fmt.Errorf("the new lock does not build, so it was not kept: %w", err)
+				if ctx.Err() != nil {
+					return 1, ctx.Err()
+				}
+				if errors.Is(err, nixexec.ErrStopped) {
+					return 1, fmt.Errorf("%w while it built the system, so the new lock was not kept - run it again", err)
+				}
+				return 1, fmt.Errorf("the system was not built, so the new lock was not kept: %w", err)
 			}
 		}
 		if diff, err = lockfile.Diff(before, after); err != nil {
@@ -291,7 +303,8 @@ func borrowGitHubToken(ctx context.Context) {
 	if err != nil || token == "" {
 		return
 	}
-	os.Setenv("NIX_CONFIG", "access-tokens = github.com="+token+"\n"+os.Getenv("NIX_CONFIG"))
+	// Added, and last: this keeps every token the user has, for github.com too.
+	os.Setenv("NIX_CONFIG", os.Getenv("NIX_CONFIG")+"\nextra-access-tokens = github.com="+token)
 }
 
 // candidate is the scratch copy together with how to bump and judge it.
@@ -315,7 +328,7 @@ func (c *candidate) Pins() (map[string]string, error) {
 // readableOnceChanged finds out before any input takes the blame whether nix
 // needs the submodules that are not checked out. It fetches those of a clean
 // tree itself, but wants all of them there once flake.lock has changed.
-func (c *candidate) readableOnceChanged(ctx context.Context) error {
+func (c *candidate) readableOnceChanged(ctx context.Context, repo string) error {
 	names := strings.Join(c.Absent, ", ")
 	fmt.Printf(">> flake-update: not checked out: the submodule %s\n", names)
 	lock, err := os.OpenFile(filepath.Join(c.Dir, "flake.lock"), os.O_APPEND|os.O_WRONLY, 0)
@@ -326,8 +339,10 @@ func (c *candidate) readableOnceChanged(ctx context.Context) error {
 	if err := errors.Join(err, lock.Close()); err != nil {
 		return err
 	}
-	if err := nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig); err != nil {
-		return fmt.Errorf("nix cannot read this flake with a changed flake.lock while a submodule is not checked out (%s) - run: git submodule update --init --recursive\n%w", names, err)
+	if err := nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig); errors.Is(err, nixexec.ErrStopped) {
+		return err
+	} else if err != nil {
+		return fmt.Errorf("nix cannot read this flake with a changed flake.lock while a submodule is not checked out (%s) - run: %sgit submodule update --init --recursive\n%w", names, goTo(repo), err)
 	}
 	return c.Restore()
 }
@@ -339,10 +354,14 @@ func isHere(toplevel string) bool {
 	ref, _, _ := strings.Cut(toplevel, "#")
 	ref, query, _ := strings.Cut(ref, "?")
 	for _, scheme := range []string{"path:", "git+file:"} {
-		ref = strings.TrimPrefix(ref, scheme)
+		if rest, ok := strings.CutPrefix(ref, scheme); ok {
+			ref = cmp.Or(rest, "/") // that is what nix makes of nothing
+		}
 	}
 	params, err := url.ParseQuery(query)
-	return err == nil && path.Clean(ref) == "." && !params.Has("dir") && !params.Has("ref") && !params.Has("rev")
+	// Any name leads away, even with a ".." after it: it may be a symlink.
+	away := path.IsAbs(ref) || slices.ContainsFunc(strings.Split(ref, "/"), func(part string) bool { return part != "" && part != "." })
+	return err == nil && !away && !params.Has("dir") && !params.Has("ref") && !params.Has("rev")
 }
 
 var (
