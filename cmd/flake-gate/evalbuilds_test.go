@@ -37,6 +37,7 @@ func importRig(t *testing.T, downFor int64, has func(string) bool, verbose, show
 	stub := "#!/bin/sh" + saysConfig + `
 cd '` + dir + `'
 case "$1 $*" in
+build*--expr*) ;;
 build*-vvv*) echo x >>verbose; ` + verbose + ` ;;
 build*) [ -e built ] || echo "building '/nix/store/` + toolDrv + `.drv'..." >&2; touch built; [ ! -e stop ] || { how=$(cat stop); rm stop; eval "$how"; }; [ ! -e broken ] || { echo "error: broken" >&2; exit 1; } ;;
 derivation*)

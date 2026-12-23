@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/phycoforce/flake-gate/internal/gate"
+	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/probe"
 )
 
@@ -45,6 +47,19 @@ func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Re
 			return code, res
 		}
 	}
+}
+
+// retry calls nix again while its daemon is away, as long as patience lasts.
+func (p *patience) retry(ctx context.Context, client *probe.Client, nix func() error) error {
+	err := nix()
+	for trouble := (nixexec.Trouble{}); errors.As(err, &trouble) && !trouble.Permanent && p.left >= p.pause; {
+		fmt.Fprintf(os.Stderr, "?? flake-update: %s - waiting up to %s for that to pass\n", trouble.Why, p.left)
+		p.waitOut(ctx, client, nil)
+		start := time.Now()
+		err = nix()
+		p.left = max(0, p.left-time.Since(start))
+	}
+	return err
 }
 
 // waitOut pauses at least once, then until every cache answers. false when

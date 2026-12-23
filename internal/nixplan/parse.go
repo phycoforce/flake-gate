@@ -51,8 +51,18 @@ var (
 
 	// NetErrorRe matches a transport failure,
 	// not a judgment about this lock - checked only when nix exited non-zero.
-	// nix <= 2.35 wraps a failed tarball input; Lix spells out the curl code.
-	NetErrorRe = regexp.MustCompile(`^[[:space:]]*(● )?error: (Failed to open archive \(Source threw exception: error: )?unable to download '[^']+': (HTTP error (5[0-9]{2}|408|429)|[A-Z].*\((curl error code=)?[0-9]+\))|^[[:space:]]*(● )?error: Failed to fetch git repository '(https?|ssh|git):|API rate limit exceeded`)
+	NetErrorRe = regexp.MustCompile(`^[[:space:]]*(● )?error: ` + noDownload + noAnswer + `|^[[:space:]]*(● )?error: Failed to fetch git repository '(https?|ssh|git):|API rate limit exceeded`)
+	// What git says of an outage, and how nix <= 2.32 and Lix end after that. Nix 2.31
+	// puts both into one line.
+	reGitDown   = regexp.MustCompile(`^\s*(?:error: Failed to fetch git repository \S+ : )?(?:fatal: unable to (?:access '|connect to |look up )|error: RPC failed; HTTP (?:5[0-9]{2}|408|429) |ssh: connect to host |ssh: Could not resolve hostname |kex_exchange_identification: |Connection timed out during banner exchange)`)
+	reGitRefuse = regexp.MustCompile(`: The requested URL returned error: 4(?:[^02]|0[^8]|2[^9])`)
+	reGitFailed = regexp.MustCompile(`^\s*(?:● )?error: (?:program 'git' failed|Cannot find Git revision |Failed to fetch git repository [^'"])`)
+	// Nix gives up over a download it may only have warned about. A cache whose
+	// nix-cache-info is missing was not even asked for it.
+	reNoSubstitute = regexp.MustCompile(`^\s*(?:● )?error: some substitutes for the outputs of derivation '[^']*' failed`)
+	reNetWarning   = regexp.MustCompile(`^\s*warning: ` + noDownload + noAnswer)
+	// A server answered, but not with a package or an input, or not to its end.
+	reDamaged = regexp.MustCompile(`^\s*(?:● )?error: (?:NAR info file '[^']*' is corrupt|cannot read file .*\bfrom tarball|[Ff]ailed to (?:extract|open) archive(?:: | \()(?i:truncated)|` + noDownload + `HTTP error [23][0-9]{2} .*\(curl error)`)
 
 	re5xxEvidence   = regexp.MustCompile(`unable to download '(https?://[^/']+)[^']*': HTTP error ([0-9]{3})`)
 	reNoPassword    = regexp.MustCompile(`unable to download '(https?://[^']+)/(nix-cache-info|[0-9a-z]{32}\.narinfo)[^']*': HTTP error 401`)
@@ -67,8 +77,21 @@ var (
 	reNoNamespaces = regexp.MustCompile(`^\s*(?:● )?error: (?:build of '[^']*' on '[^']*' failed: error: )?(?:(?:Sandboxing is enabled due to [^,]*, but )?this system does not support the kernel namespaces|cannot perform a sandboxed build because user namespaces are not )`)
 	// Nix tests for no more than that beforehand. This is what it says if anything else is
 	// forbidden that a sandbox needs, or if what sets one up cannot start or is killed.
-	reNotStarted = regexp.MustCompile(`^\s*(?:● )?error: (?:build of '[^']*' on '[^']*' failed: error: )?((?:unable to fork|fork failed|clone\(\) failed|setns\(\w+\)|cannot set (?:host|domain) name|set[ug]id failed|opening pseudoterminal master|unsharing (?:mount|cgroup) namespace|cannot pivot old root directory onto .*|unable to load seccomp BPF program|helper check-namespace-support failed|failed to run vfork child): .*|unable to start build process.*|vfork child unexpectedly did not produce a value|unexpected EOF reading a line|reading a line: Input/output error|Resource temporarily unavailable)$`)
-	reForbidden  = regexp.MustCompile(`: (?:Operation not permitted|No such (?:file or directory|device)|.* signal 31\b.*)$`) // 31: a filter for system calls
+	reNotStarted = regexp.MustCompile(noBuild + `((?:unable to fork|fork failed|clone\(\) failed|setns\(\w+\)|cannot set (?:host|domain) name|set[ug]id failed|opening pseudoterminal master|unsharing (?:mount|cgroup) namespace|cannot pivot old root directory onto .*|unable to load seccomp BPF program|helper check-namespace-support failed|failed to run vfork child): .*|unable to start build process.*|vfork child unexpectedly did not produce a value|unexpected EOF reading a line|reading a line: Input/output error|Resource temporarily unavailable)$`)
+	// It does not even try to in a directory that others can write to, or without build users.
+	reBuildDir   = regexp.MustCompile(noBuild + `(Path .* world-writable or a symlink)\b`)
+	reBuildUsers = regexp.MustCompile(noBuild + `(the group '[^']*' specified in 'build-users-group' does not exist|the build users group '[^']*' has no members|the user '[^']*' in the group '[^']*' does not exist)`)
+	// Its own files, or the disk. A flake can only fail over other ones.
+	reFiles = regexp.MustCompile(`^\s*note: build failure may have been caused by lack of free disk space|` + noBuild +
+		`(?:cannot open SQLite database |executing SQLite |SQLite database .* is busy|creating statement '|(?:starting|committing) transaction|setting journal mode|(?:opening user lock|creating directory) .*: Permission denied$|.*: (?:No space left on device|Too many open files|Read-only file system)$)`)
+	reForbidden = regexp.MustCompile(`: (?:Operation not permitted|No such (?:file or directory|device)|.* signal 31\b.*)$`) // 31: a filter for system calls
+)
+
+const (
+	// nix <= 2.35 wraps a failed tarball input; Lix spells out the curl code.
+	noDownload = `(Failed to open archive \(Source threw exception: error: )?unable to download '[^']+': `
+	noAnswer   = `(HTTP error (5[0-9]{2}|408|429)|[A-Z].*\((curl error code=)?[0-9]+\))`
+	noBuild    = `^\s*(?:● )?error: (?:build of '[^']*' on '[^']*' failed: error: )?`
 )
 
 // killed are the ends of a builder that come from outside: SIGKILL or SIGTERM, or
@@ -219,6 +242,12 @@ type NetworkCheckResult struct {
 	NotStarted string
 	// Forbidden: that will not be different the next time.
 	Forbidden bool
+	// Setting is the one in nix.conf that may be the reason.
+	Setting string
+	// Files: nix could not write to the disk, or not use its own files.
+	Files bool
+	// Damaged: what nix has to download did not arrive in one piece.
+	Damaged bool
 	// Killed is the derivation evaluation needed and whose build was killed.
 	Killed   string
 	Reason   string
@@ -230,31 +259,50 @@ type NetworkCheckResult struct {
 // mid-plan as infrastructure facts, not a verdict on this lock.
 func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 	if nixRC != 0 {
-		if anyLine(planText, NetErrorRe) {
-			evidence := append(fiveXXEvidence(planText), matchingLines(planText, NetErrorRe)...)
-			return NetworkCheckResult{CannotJudge: true, Reason: "nix failed on a network error, not on this lock", Evidence: uniqHead(evidence, 5)}
+		last, evidence := lastError(planText), matchingLines(planText, NetErrorRe)
+		gaveUp := anyLine(planText, reNoSubstitute)
+		if gaveUp { // Lix 2.95 only warns about the download before that
+			evidence = append(evidence, slices.DeleteFunc(matchingLines(planText, reNetWarning), reCacheInfoDown.MatchString)...)
 		}
-		if m := reNoPassword.FindStringSubmatch(lastError(planText)); m != nil {
+		if reGitFailed.MatchString(last) {
+			evidence = append(evidence, slices.DeleteFunc(matchingLines(planText, reGitDown), reGitRefuse.MatchString)...)
+		}
+		if len(evidence) > 0 {
+			return NetworkCheckResult{CannotJudge: true, Reason: "nix failed on a network error, not on this lock", Evidence: uniqHead(append(fiveXXEvidence(planText), evidence...), 5)}
+		}
+		if m := reNoPassword.FindStringSubmatch(last); m != nil {
 			return NetworkCheckResult{CannotJudge: true, NoPassword: m[1], NoPasswordFor: m[2], Reason: "nix gave up because " + m[1] + " wants a password"}
 		}
 		if anyLine(planText, reDaemonDied) {
 			return NetworkCheckResult{CannotJudge: true, DaemonDied: true, Reason: "the nix daemon died mid-plan - infrastructure, not this lock", Evidence: uniqHead(fiveXXEvidence(planText), 5)}
 		}
+		// Maybe nix only needs that package because a cache is down.
+		besides := func(r NetworkCheckResult) NetworkCheckResult {
+			r.CannotJudge, r.Incomplete, r.Evidence = true, anyLine(planText, reCacheInfoDown), uniqHead(matchingLines(planText, reCacheInfoDown), 5)
+			return r
+		}
 		if anyLine(planText, reNoNamespaces) {
-			return NetworkCheckResult{
-				CannotJudge: true, NoNamespaces: true, Reason: "nix has to build a package to evaluate this flake, but is not allowed the namespaces it needs",
-				Incomplete: anyLine(planText, reCacheInfoDown), Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5),
-			}
+			return besides(NetworkCheckResult{NoNamespaces: true, Reason: "nix has to build a package to evaluate this flake, but is not allowed the namespaces it needs"})
 		}
 		if lines := matchingLines(planText, reNotStarted); len(lines) > 0 {
 			why := reNotStarted.FindStringSubmatch(lines[0])[1]
-			return NetworkCheckResult{
-				CannotJudge: true, NotStarted: why, Forbidden: reForbidden.MatchString(why), Reason: "nix could not start a process it needs to evaluate this flake: " + why,
-				Incomplete: anyLine(planText, reCacheInfoDown), Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5),
+			return besides(NetworkCheckResult{NotStarted: why, Forbidden: reForbidden.MatchString(why), Reason: "nix could not start a process it needs to evaluate this flake: " + why})
+		}
+		for setting, re := range map[string]*regexp.Regexp{"build-dir": reBuildDir, "build-users-group": reBuildUsers} {
+			if lines := matchingLines(planText, re); len(lines) > 0 {
+				why := re.FindStringSubmatch(lines[0])[1]
+				return besides(NetworkCheckResult{NotStarted: why, Forbidden: true, Setting: setting, Reason: "nix has to build a package to evaluate this flake, but refuses to: " + why})
 			}
+		}
+		if anyLine(planText, reFiles) {
+			return besides(NetworkCheckResult{Files: true, Reason: "nix could not write to the disk, or not use its own files, while it evaluated this flake"})
 		}
 		if drv := killedBuild(planText); drv != "" {
 			return NetworkCheckResult{CannotJudge: true, Killed: drv, Reason: "the build of " + drv + " was killed, and nix needs it to evaluate"}
+		}
+		// Any other broken download may come from a cache that nix could do without.
+		if gaveUp || reDamaged.MatchString(last) {
+			return NetworkCheckResult{CannotJudge: true, Damaged: true, Reason: "a download that nix needs to evaluate this flake is damaged or not complete"}
 		}
 		return NetworkCheckResult{Reason: "evaluation failed"}
 	}
@@ -266,6 +314,9 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 	}
 	return NetworkCheckResult{}
 }
+
+// NotStarted reports whether nix ended because it could not start a process.
+func NotStarted(said string) bool { return anyLine(said, reNotStarted) }
 
 // killedBuild is the derivation whose build was killed, "" if none was, or if
 // another one failed by itself. Those that need it fail after it.

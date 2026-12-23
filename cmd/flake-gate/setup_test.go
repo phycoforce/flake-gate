@@ -21,6 +21,11 @@ case "$1 $2 $3" in
 esac
 `
 
+// works is the part of a stub nix that can build something else than the flake.
+const works = `
+case "$1 $2" in "build --expr") eval "${STUB_WORKS:-exit 0}" ;; esac
+`
+
 func TestMain(m *testing.M) {
 	// Git sets these for a hook, and then every test would work on that repository.
 	for _, e := range os.Environ() {

@@ -434,6 +434,29 @@ func TestRun_AStoppedNixBlamesNoInput(t *testing.T) {
 	}
 }
 
+// Nix does not work on this machine, which no input can be blamed for.
+func TestRun_NixDoesNotWork(t *testing.T) {
+	why := nixexec.Trouble{Why: "a mistake", Next: "correct it.", Permanent: true}
+	for name, setup := range map[string]func(*fake){
+		"for the batch": func(f *fake) { f.bumpErr = func([]string) error { return why } },
+		"for this flake": func(f *fake) {
+			f.bumpErr, f.unreadable = func([]string) error { return errors.New("no") }, fmt.Errorf("nix: %w", why)
+		},
+		"for one of them": func(f *fake) {
+			f.judge = refuses("a")
+			f.bumpErr = func(in []string) error { return map[bool]error{true: why}[in[0] == "b"] }
+		},
+	} {
+		f := newFake("a", "b")
+		f.judge = refuses()
+		setup(f)
+		res, err := Run(context.Background(), f, []string{"a", "b"}, quiet)
+		if j := res.CannotJudge; err != nil || j == nil || j.Reason != why.Why || j.Next != why.Next || !j.Permanent {
+			t.Errorf("%s: err %v, got %+v", name, err, res.CannotJudge)
+		}
+	}
+}
+
 // The signal that ends the run also stops nix, which is no verdict to report.
 func TestRun_AnInterruptIsNotAStoppedNix(t *testing.T) {
 	for _, at := range []string{"a,b", "a"} {

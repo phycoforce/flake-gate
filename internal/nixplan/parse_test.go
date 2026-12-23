@@ -215,6 +215,76 @@ func TestCheckDegradedNetwork_EveryNixWording(t *testing.T) {
 	}
 }
 
+// An outage may pass. A download that breaks off or is damaged, although the server
+// answers, may be so every night.
+func TestCheckDegradedNetwork_BrokenDownload(t *testing.T) {
+	const before = "error:\n       … while evaluating derivation 'x'\n\n       "
+	const gaveUp = before + "error: some substitutes for the outputs of derivation '/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-x.drv' failed (usually happens due to networking issues); try '--fallback' to build derivation from source \n"
+	const nar, narinfo = "unable to download 'http://h/nar/0.nar': ", "unable to download 'http://h/0.narinfo': "
+	for name, said := range map[string]string{
+		"nix 2.32, a git input":       before + "error: Failed to fetch git repository http://h/x.git : fatal: unable to access 'http://h/x.git/': Failed to connect to h port 80\n",
+		"nix 2.28, a git input":       "fatal: unable to access 'http://h/x.git/': Failed to connect to h port 80 after 0 ms: Could not connect to server\n" + before + "error: Cannot find Git revision '0123' in ref 'refs/heads/main' of repository 'http://h/x.git'! Please make sure\n",
+		"nix 2.32, through ssh":       before + "error: Failed to fetch git repository ssh://git@h/x.git : ssh: connect to host h port 22: Connection refused\n",
+		"nix 2.36, a git input":       before + "error: Failed to fetch git repository 'http://h/x.git'\n",
+		"nix 2.31, git says more":     before + "error: Failed to fetch git repository http://h/x.git : remote: Service is down for maintenance\n       fatal: unable to access 'http://h/x.git/': The requested URL returned error: 503\n",
+		"nix 2.31, ssh says more":     before + "error: Failed to fetch git repository ssh://git@h/x.git : Warning: Permanently added 'h' (ED25519) to the list of known hosts.\n       kex_exchange_identification: read: Connection reset by peer\n",
+		"lix, in the second request":  "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503\nfatal: expected flush after ref listing\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, git://":                 "fatal: unable to connect to h:\nh[0: 192.0.2.1]: errno=Connection refused\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, git:// to no host":      "fatal: unable to look up h (port 9418) (Name or service not known)\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a slow ssh server":      "Connection timed out during banner exchange\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a slow git server":      "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 408\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a busy git server":      "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 429\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a git input":            "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 503\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, an input through ssh":   "ssh: Could not resolve hostname h: Name or service not known\nfatal: Could not read from remote repository.\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix 2.95 only warns":         "warning: " + narinfo + "Failed to connect to h port 80 after 0 ms: Could not connect to server (curl error code=7)\n" + gaveUp,
+		"lix 2.95, a server error":    "warning: error: " + narinfo + "HTTP error 500 (Internal Server Error)\n       ; retrying in 402 ms (attempt 1/2)\nwarning: " + narinfo + "HTTP error 500 (Internal Server Error)\n" + gaveUp,
+		"lix 2.95, for a build of it": "warning: " + narinfo + "HTTP error 503 (Service Unavailable)\n" + gaveUp + "error: 1 dependencies of derivation 'y' failed to build\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || r.Damaged || r.Reason != "nix failed on a network error, not on this lock" || len(r.Evidence) == 0 {
+			t.Errorf("%s: got %+v", name, r)
+		}
+	}
+	for name, said := range map[string]string{
+		"nix, not complete":     "error: NAR for '/nix/store/x' fetched from 'http://h' is incomplete\n" + gaveUp,
+		"no archive":            "error: bad archive: input doesn't look like a Nix archive\n" + gaveUp,
+		"one of several":        "error:\n       ● " + strings.TrimPrefix(gaveUp, before),
+		"for a build of it":     gaveUp + "error: Cannot build '/nix/store/y.drv'.\n       Reason: 1 dependency failed.\n",
+		"nix, in the middle":    "error: " + nar + "HTTP error 200 (curl error: Failure when receiving data from the peer)\n" + gaveUp,
+		"lix, in the middle":    "error: " + nar + "HTTP error 200 (OK) (curl error code=56: Recv failure: Connection reset by peer)\n" + gaveUp,
+		"input, to a dead host": before + "error: Failed to open archive (Source threw exception: error: unable to download 'http://h/x.tar.gz': HTTP error 302 (curl error: Could not connect to server))\n",
+		"another cache is dead": "warning: unable to download 'http://dead/nix-cache-info': Could not connect to server (7) Failed to connect\nerror: NAR for '/nix/store/x' fetched from 'http://h' is incomplete\n" + gaveUp,
+		"a maintenance page":    before + "error: NAR info file '0.narinfo' is corrupt: expecting ':' at line 1\n",
+		"input, a short one":    before + "error: Failed to open archive (truncated gzip input)\n",
+		"input, nix 2.28":       before + "error: cannot read file 'src/big' from tarball\n",
+		"input, nix":            before + "error: cannot read file from tarball: Truncated tar archive detected while reading data\n",
+		"input, lix":            before + "error: failed to extract archive (Truncated tar archive detected while reading data)\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || !r.Damaged || r.Incomplete {
+			t.Errorf("%s: got %+v", name, r)
+		}
+	}
+	for name, said := range map[string]string{
+		"a cache is down, and the flake is broken": "warning: " + narinfo + "HTTP error 503\nerror: broken\n",
+		"another cache has it, and it is broken":   "error: " + nar + "HTTP error 200 (curl error: Failure when receiving data from the peer)\n" + before + "error: broken\n",
+		"it is built instead, and it is broken":    "error: NAR info file '0.narinfo' is corrupt: expecting ':' at line 1\n" + before + "error: broken\n",
+		"nix 2.32, the repository is gone":         before + "error: Failed to fetch git repository http://h/x.git : fatal: repository 'http://h/x.git/' not found\n",
+		"nix 2.32, ssh wants a key":                before + "error: Failed to fetch git repository ssh://git@h/x.git : git@h: Permission denied (publickey).\n",
+		"nix 2.32, git is refused":                 before + "error: Failed to fetch git repository http://h/x.git : fatal: unable to access 'http://h/x.git/': The requested URL returned error: 403\n",
+		"nix 2.32 goes on, and it is broken":       "error: Failed to fetch git repository http://h/x.git : fatal: unable to access 'http://h/x.git/': Could not resolve host: h\nwarning: could not update local clone\n" + before + "error: broken\n",
+		"git is refused later":                     "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\n" + before + "error: program 'git' failed with exit code 128\n",
+		"git is refused":                           "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 403\n" + before + "error: program 'git' failed with exit code 128\n",
+		"git goes on, and it is broken":            "fatal: unable to access 'https://h/x.git/': Could not resolve host: h\nwarning: could not update local clone\n" + before + "error: broken\n",
+		"in the log of a builder":                  before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       Last 1 log lines:\n       > error: some substitutes for the outputs of derivation 'x' failed\n",
+		"in a trace":                               "trace: error: some substitutes for the outputs of derivation 'x' failed\nerror: broken\n",
+		"the wrong file":                           before + "error: Failed to open archive (Unrecognized archive format)\n",
+		"an input that is gone, after a redirect":  before + "error: unable to download 'http://h/x.tar.gz': HTTP error 404\n",
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.CannotJudge {
+			t.Errorf("%s: got %+v, though the flake is to blame", name, r)
+		}
+	}
+}
+
 func TestCheckDegradedNetwork_RateLimit(t *testing.T) {
 	plan := "error: API rate limit exceeded for installation ID 12345.\n"
 	if r := CheckDegradedNetwork(plan, 1); !r.CannotJudge {
@@ -383,6 +453,56 @@ func TestCheckDegradedNetwork_NotStarted(t *testing.T) {
 		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || r.NotStarted == "" || r.Forbidden != forbidden || !strings.HasSuffix(r.Reason, ": "+r.NotStarted) {
 			t.Errorf("%s got %+v", said, r)
 		}
+	}
+	// Nix does not even try, as root.
+	for said, setting := range map[string]string{
+		before + "error: Path \"/tmp\" is world-writable or a symlink. That's not allowed for security.\n":                                                                         "build-dir",
+		before + "error: Path /tmp/a b/nix/var/nix/builds or a parent directory is world-writable or a symlink. That's not allowed for security.\n":                                "build-dir",
+		"error: build of '/nix/store/x.drv' on 'ssh-ng://h' failed: error: Path \"/tmp\" is world-writable or a symlink. That's not\nerror: Cannot build 'x'.\n":                   "build-dir",
+		before + "error: the group 'nixbld' specified in 'build-users-group' does not exist\n":                                                                                     "build-users-group",
+		before + "error: the build users group 'nixbld' has no members\n":                                                                                                          "build-users-group",
+		before + "error: the user 'nixbld1' in the group 'nixbld' does not exist\nerror: 1 dependencies of derivation '/nix/store/x.drv' failed to build\n":                        "build-users-group",
+		"trace: error: Path \"/tmp\" is world-writable or a symlink\nerror: broken\n":                                                                                              "",
+		before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       Last 1 log lines:\n       > error: Path /tmp is world-writable or a symlink\n": "",
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.Setting != setting || r.CannotJudge != (setting != "") || r.Forbidden != r.CannotJudge {
+			t.Errorf("%s got %+v, want %q", said, r, setting)
+		}
+	}
+	// The disk, or what nix needs besides the flake.
+	for said, files := range map[string]bool{
+		before + "error: writing to file: No space left on device\n":                                                                                                               true,
+		before + "error: creating pipe: Too many open files\n":                                                                                                                     true,
+		before + "error: creating directory \"/nix/var/nix/userpool\": Read-only file system\n":                                                                                    true,
+		before + "error: creating directory '/home/me/.cache/nix/fetcher-locks': Permission denied\n":                                                                              true,
+		before + "error: opening user lock '/nix/var/nix/userpool/30001': Permission denied\n":                                                                                     true,
+		before + "error: cannot open SQLite database '/home/me/.cache/nix/fetcher-cache-v4.sqlite': unable to open database file\n":                                                true,
+		before + "error: executing SQLite statement 'pragma\n         synchronous = off;': database or disk is full, database or disk\n":                                           true,
+		"error: Cannot build '/nix/store/x.drv'.\n       Reason: builder failed with exit code 1.\nnote: build failure may have been caused by lack of free disk space\n":          true,
+		before + "error: setting journal mode: database or disk is full (in '/s/db.sqlite')\n":                                                                                     true,
+		before + "error: committing transaction: disk I/O error, disk I/O error (in '/s/db.sqlite')\n":                                                                             true,
+		before + "error: creating statement 'select 1': file is not a database (in '/s/db.sqlite')\n":                                                                              true,
+		before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       > note: build failure may have been caused by lack of free disk space\n":       false,
+		before + "error: opening file '/etc/secret': Permission denied\n":                                                                                                          false,
+		before + "error: attribute 'SQLite' missing\n":                                                                                                                             false,
+		before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       Last 1 log lines:\n       > error: writing to file: No space left on device\n": false,
+		"error (ignored): SQLite database '/home/me/.cache/nix/eval-cache-v6/x.sqlite' is busy\n" + before + "error: broken\n":                                                     false,
+		"trace: error: writing to file: No space left on device\n" + before + "error: broken\n":                                                                                    false,
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.Files != files || r.CannotJudge != files || r.Forbidden {
+			t.Errorf("%s got %+v, want %v", said, r, files)
+		}
+	}
+	// What keeps nix from building says more than a download that broke, or than a kill.
+	const gaveUp = "error: some substitutes for the outputs of derivation '/nix/store/x.drv' failed (usually happens)\n"
+	if r := CheckDegradedNetwork(gaveUp+"error: unable to fork: Resource temporarily unavailable\n", 1); r.Damaged || r.NotStarted == "" {
+		t.Errorf("no process, and a broken download: got %+v", r)
+	}
+	if r := CheckDegradedNetwork(gaveUp+"error: writing to file: No space left on device\n", 1); r.Damaged || !r.Files {
+		t.Errorf("no room, and a broken download: got %+v", r)
+	}
+	if r := CheckDegradedNetwork(gaveUp+"error: builder for '/nix/store/0000000000000000000000000000000k-x.drv' failed due to signal 9 (Killed)\n", 1); r.Damaged || r.Killed == "" {
+		t.Errorf("a killed build, and a broken download: got %+v", r)
 	}
 	// Of two reasons, the one that will not pass by itself counts.
 	const killed = "error: builder for '/nix/store/0000000000000000000000000000000k-x.drv' failed due to signal 9 (Killed)\n"

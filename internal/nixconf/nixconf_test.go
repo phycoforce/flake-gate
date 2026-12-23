@@ -70,3 +70,16 @@ func TestWithout(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestWithoutPasswords_InALineOfNixConf(t *testing.T) {
+	for said, want := range map[string]string{
+		"syntax error in configuration line 'access-tokens github.com=secret' in '/etc/nix/nix.conf'": "syntax error in configuration line '...' in '/etc/nix/nix.conf'",
+		`syntax error in configuration line 'access-tokens=x=secret it's in one' in "NIX_CONFIG"`:     `syntax error in configuration line '...' in "NIX_CONFIG"`,
+		"illegal configuration line 'secret' in '$NIX_CONFIG'\nnot in 'here'":                         "illegal configuration line '...' in '$NIX_CONFIG'\nnot in 'here'",
+		"warning: Unrecognized GitLab token type glpat-secret\nmore":                                  "warning: Unrecognized GitLab token type ...\nmore",
+	} {
+		if got := WithoutPasswords(said); got != want {
+			t.Errorf("got %q", got)
+		}
+	}
+}

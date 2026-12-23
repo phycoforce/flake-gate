@@ -147,7 +147,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			}
 			return cannotJudge(net.Reason, nil, health)
 		}
-		if net.NoNamespaces || net.NotStarted != "" {
+		if net.NoNamespaces || net.NotStarted != "" || net.Files || net.Damaged {
 			// Maybe nix only has to build it because of an outage.
 			o := outageOf(net, health, turnedAway)
 			down := o.any && !o.lasts
@@ -155,6 +155,18 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			switch {
 			case down:
 				advice = o.advice
+			case net.Damaged:
+				advice = "re-run it. If that does not help, look at what nix says about the download."
+			case net.Files && in.Cold:
+				advice = "make sure that the disk has room, and that nix can write to its own files, such as ~/.cache/nix. To put the empty store on another disk, set TMPDIR."
+			case net.Files:
+				advice = "make sure that the disk has room, and that nix can write to its own files, such as ~/.cache/nix."
+			case net.Setting == "build-dir" && in.Cold:
+				advice = "set TMPDIR to a directory that is not inside one others can write to, such as /root. If build-dir is set in nix.conf, the same goes for that."
+			case net.Setting == "build-dir":
+				advice = "set build-dir in the nix.conf there to a directory that is not inside one others can write to, or leave it out."
+			case net.Setting != "":
+				advice = "correct " + net.Setting + " in the nix.conf there, or add these users."
 			case net.Forbidden:
 				advice = "allow all that nix's sandbox needs where nix builds. In a systemd service, ProtectHostname=, PrivateDevices=, RestrictNamespaces= and SystemCallFilter= may forbid some of it."
 			case net.NotStarted != "":
@@ -162,7 +174,7 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			case !in.Cold: // the daemon has them, except in a container
 				advice = "allow namespaces where nix builds, or set sandbox-fallback = true in the nix.conf there."
 			}
-			if in.Cold && !in.WriteBaseline { // a baseline needs the empty store
+			if in.Cold && !in.WriteBaseline && !net.Damaged { // a baseline needs the empty store
 				advice = "run this without --cold, or " + advice
 			}
 			res := appendCannotJudge(Result{Stderr: splitLines(in.PlanText)}, net.Reason, net.Evidence, health, advice)

@@ -242,24 +242,133 @@ func TestDryRunPlan_AFeatureIsOff(t *testing.T) {
 	} {
 		t.Setenv("STUB_SAYS", said)
 		_, rc, err := DryRunPlan(context.Background(), DryRunOptions{Dir: dir})
-		var off FeatureOff
-		if errors.As(err, &off); string(off) != want || want == "" && (rc != 1 || err != nil) {
+		var trouble Trouble
+		if errors.As(err, &trouble); want == "" && (rc != 1 || err != nil) || want != "" && trouble != featureOff(want) {
 			t.Errorf("%s:\n got rc %d, err %v, want %q", said, rc, err, want)
 		}
 	}
 	const add = "add this line at the end of your nix.conf, usually ~/.config/nix/nix.conf: extra-experimental-features = nix-command flakes"
 	t.Setenv("NIX_CONFIG", "extra-access-tokens = github.com=x")
-	if got := FeatureOff("nix-command").Next(); got != add {
+	if got := featureOff("nix-command").Next; got != add {
 		t.Errorf("got %q", got)
 	}
 	t.Setenv("NIX_CONFIG", "experimental-features = nix-command")
-	if got := FeatureOff("nix-command").Next(); got != strings.Replace(add, "your nix.conf, usually ~/.config/nix/nix.conf", "$NIX_CONFIG, which wins over nix.conf", 1) {
+	if got := featureOff("nix-command").Next; got != strings.Replace(add, "your nix.conf, usually ~/.config/nix/nix.conf", "$NIX_CONFIG, which wins over nix.conf", 1) {
 		t.Errorf("got %q, though $NIX_CONFIG wins over the file", got)
 	}
 	t.Setenv("NIX_CONFIG", "")
 	// The flake can do that too, if nix accepts its settings.
-	if got := FeatureOff("flakes").Next(); !strings.Contains(got, "the flake's nixConfig") || !strings.HasSuffix(got, add) {
+	if got := featureOff("flakes").Next; !strings.Contains(got, "the flake's nixConfig") || !strings.HasSuffix(got, add) {
 		t.Errorf("got %q", got)
+	}
+}
+
+// Each version has words for a daemon that is not there, does not answer or goes away.
+func TestDryRunPlan_NoDaemon(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$STUB_SAYS\" >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for said, why := range map[string]string{
+		"error:\n       … while fetching the input 'path:.'\n\n       error: cannot connect to socket at '/s': No such file or directory": "cannot connect to socket at '/s': No such file or directory",
+		"error: could not connect to any lix socket (tried /s)":                                                                           "could not connect to any lix socket (tried /s)",
+		"error: cannot open connection to remote store 'ssh-ng://me:secret@h': error: reading from file: Connection reset by peer":        "cannot open connection to remote store 'ssh-ng://me:xxxxx@h': error: reading from file: Connection reset by peer",
+		"error:\n       … while evaluating x\n\n       error: reading from file: Connection reset by peer":                                "reading from file: Connection reset by peer",
+		"error: write of 72 bytes: Broken pipe":                           "write of 72 bytes: Broken pipe",
+		"error: read failed: Connection reset by peer":                    "read failed: Connection reset by peer",
+		"error: Nix daemon disconnected unexpectedly (maybe it crashed?)": "Nix daemon disconnected unexpectedly (maybe it crashed?)",
+		"error: stream ended unexpectedly":                                "stream ended unexpectedly",
+		"error: failed to start SSH connection to 'cache'":                "failed to start SSH connection to 'cache'",
+		"error: cannot connect to 'cache'":                                "cannot connect to 'cache'",
+		// The flake is to blame for these.
+		"trace: error: cannot connect to socket at '/s'\nerror: broken":                                          "",
+		"error: Cannot build 'x'.\n       Last 1 log lines:\n       > error: cannot connect to socket at '/s'":   "",
+		"error: cannot connect to socket at '/s'\nerror: a program that the flake runs said that, this is worse": "",
+	} {
+		t.Setenv("STUB_SAYS", said)
+		_, rc, err := DryRunPlan(context.Background(), DryRunOptions{Dir: dir})
+		var trouble Trouble
+		if errors.As(err, &trouble); why == "" && (rc != 1 || err != nil) || why != "" && (trouble.Why != "nix cannot reach its store or a cache: "+why || trouble.Permanent || trouble.Next == "") {
+			t.Errorf("%s:\n got rc %d, err %+v", said, rc, trouble)
+		}
+	}
+}
+
+// A flake that failed is to blame if nix can build something else, in the same place and
+// with the same settings.
+func TestWorks(t *testing.T) {
+	defer func(d time.Duration) { signalTime = d }(signalTime)
+	signalTime = time.Millisecond
+	asked := map[string]bool{}
+	const busy = "GC Warning: Marker thread creation failed\nerror: Resource temporarily unavailable"
+	for name, c := range map[string]struct {
+		build, config string // what each call says before it fails
+		want          *Trouble
+	}{
+		"it works":                 {"", "", nil},
+		"a mistake in nix.conf":    {"error: Boolean setting 'x' has invalid value 'y'", "error: Boolean setting 'x' has invalid value 'y'", &Trouble{"nix fails without this flake too: Boolean setting 'x' has invalid value 'y'", "correct what nix complains about, in a nix.conf, in $NIX_CONFIG or in the arguments after --.", true}},
+		"no access to the store":   {"error:\n       error: opening lock file '/l': Permission denied", "", &Trouble{"nix fails without this flake too: opening lock file '/l': Permission denied", "re-run it. If that does not help, correct what nix complains about, or start the nix daemon.", false}},
+		"then it is stopped":       {"error: x", "kill", &Trouble{"nix fails without this flake too: x", "re-run it. If that does not help, correct what nix complains about, or start the nix daemon.", false}},
+		"it does not say why":      {" ", "", &Trouble{"nix fails without this flake too: exit status 1", "re-run it. If that does not help, correct what nix complains about, or start the nix daemon.", false}},
+		"no daemon":                {"error: cannot connect to socket at '/s': Connection refused", "", &Trouble{"nix cannot reach its store or a cache: cannot connect to socket at '/s': Connection refused", "re-run it. If that does not help, the nix daemon or that cache may not be running, or may not let this user in.", false}},
+		"there are many processes": {busy, busy, &Trouble{"nix fails without this flake too: Resource temporarily unavailable", "re-run it. If that does not help, there may be too many processes, or not enough memory.", false}},
+	} {
+		dir := t.TempDir()
+		stub := "#!/bin/sh\necho \"$*\" >>'" + dir + "/calls'\ncase $1 in build) says=$BUILD ;; *) says=$CONFIG ;; esac\n[ \"$says\" != kill ] || kill -KILL $$\n[ -z \"$says\" ] || { echo \"$says\" >&2; exit 1; }\n"
+		if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("BUILD", c.build)
+		t.Setenv("CONFIG", c.config)
+		err := Works(context.Background(), DryRunOptions{
+			Dir: dir, Toplevel: ".#x", AcceptFlakeConfig: true, Store: "/cold",
+			ExtraArgs: []string{"--override-input", "a", "b", "--store", "/first", "--option", "max-jobs", "1", "--store", "/own"}, // the last one counts
+		})
+		var got Trouble
+		if errors.As(err, &got); (err == nil) != (c.want == nil) || c.want != nil && got != *c.want {
+			t.Errorf("%s: got %+v, %v", name, got, err)
+		}
+		calls, _ := os.ReadFile(dir + "/calls")
+		first, _, _ := strings.Cut(string(calls), "\n")
+		if !strings.HasPrefix(first, "build --expr derivation {") || !strings.Contains(first, " --store /cold --option max-jobs 1 --store /first --store /own --extra-experimental-features nix-command --option substitute false ") {
+			t.Errorf("%s: asked %q", name, first)
+		}
+		if asked[first] { // nix would find what it wrote the last time
+			t.Errorf("%s: asked the same again", name)
+		}
+		asked[first] = true
+		for _, not := range []string{".#x", "--override-input", "--accept-flake-config"} { // that would need the flake, or a feature
+			if strings.Contains(first, not) {
+				t.Errorf("%s: asked %q", name, first)
+			}
+		}
+	}
+	t.Setenv("BUILD", "")
+	if err := Works(context.Background(), DryRunOptions{ExtraArgs: []string{"--store"}}); err != nil { // nix complains about that itself
+		t.Error(err)
+	}
+}
+
+func TestFlakeMetadata_TellsABrokenFlakeFromABrokenNix(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\ncase $1 in build) exit $WORKS ;; esac\necho 'error: https://me:secret@h/x' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for works, want := range map[string]bool{"0": false, "1": true} {
+		t.Setenv("WORKS", works)
+		err := FlakeMetadata(context.Background(), dir, ".#x", false)
+		if trouble := (Trouble{}); err == nil || errors.As(err, &trouble) != want {
+			t.Errorf("another build exits %s: got %v", works, err)
+		} else if strings.Contains(err.Error(), "secret") {
+			t.Errorf("another build exits %s: %v", works, err)
+		}
+	}
+	var log strings.Builder // which is public, in GitHub Actions
+	if _, err := FlakeUpdate(context.Background(), dir, ".#x", nil, false, &log); err == nil || log.String() != "error: https://me:xxxxx@h/x\n" {
+		t.Errorf("err %v, logged %q", err, &log)
 	}
 }
 
@@ -279,7 +388,7 @@ func TestConfigSources_ADaemonThatIsNotThereIsNoAnswer(t *testing.T) {
 // Some versions obey FORCE_COLOR even into a pipe, and then nothing is recognized.
 func TestReadable_NixAlwaysAnswersInPlainText(t *testing.T) {
 	dir := t.TempDir()
-	stub := "#!/bin/sh\ncase \"$NO_COLOR $*\" in 1*\"--log-format raw\") ;; *) false ;; esac || echo \"$*\" >>'" + dir + "/coloured'\ncase \"$1\" in config) echo '" + settings + "' ;; store|eval) echo '{\"trusted\":false}' ;; esac\n"
+	stub := "#!/bin/sh\ncase \"$IN_SYSTEMD$NO_COLOR$LC_ALL $*\" in 1C*\"--log-format raw\") ;; *) false ;; esac || echo \"$*\" >>'" + dir + "/coloured'\ncase \"$1\" in config) echo '" + settings + "' ;; store|eval) echo '{\"trusted\":false}' ;; esac\n"
 	for name, data := range map[string]string{"nix": stub, "flake.nix": ""} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o755); err != nil {
 			t.Fatal(err)
@@ -287,6 +396,8 @@ func TestReadable_NixAlwaysAnswersInPlainText(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("NO_COLOR", "")
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+	t.Setenv("IN_SYSTEMD", "0") // with 1, no line of a plan would be recognized
 	ctx := context.Background()
 	_, _, errs := DryRunPlan(ctx, DryRunOptions{Dir: dir})
 	_, err := ConfigSources(ctx, dir, false, nil, false)

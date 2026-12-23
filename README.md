@@ -38,7 +38,7 @@ Save this as `flake-gate.json` in your flake, with your host's name and any othe
 Then check the lock you have now:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.8.5 -- check --policy flake-gate.json --cold
+$ nix run github:phycoforce/flake-gate/v0.8.6 -- check --policy flake-gate.json --cold
 ```
 
 The first run downloads Go and builds flake-gate from source, because no cache has it. That is about 300 MB and takes a minute or two.
@@ -48,7 +48,7 @@ The first run downloads Go and builds flake-gate from source, because no cache h
 The first run usually lists a few packages that no cache ever has, such as unfree ones. If you are fine with building those yourself, record them as your baseline:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.8.5 -- check --policy flake-gate.json --cold --write-baseline
+$ nix run github:phycoforce/flake-gate/v0.8.6 -- check --policy flake-gate.json --cold --write-baseline
 ```
 
 This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then on, so read it before you commit it. Packages that Hydra failed to build, or has not finished, are left out, because waiting fixes those.
@@ -56,12 +56,12 @@ This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then o
 ## Update inputs
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.8.5 -- update --policy flake-gate.json
+$ nix run github:phycoforce/flake-gate/v0.8.6 -- update --policy flake-gate.json
 ```
 
 Get `check` to pass on your current lock first. As long as it fails, every input is held for the same reason.
 
-`update` tries all inputs together. If that fails, it tries them one at a time, then looks for held inputs that pass together, because some only work with each other's new version. An input that cannot be fetched is held too. So is one that imports from a package whose build was killed, usually because memory ran out. All of this happens in a scratch copy, and your `flake.lock` only changes once a lock has passed.
+`update` tries all inputs together. If that fails, it tries them one at a time, then looks for held inputs that pass together, because some only work with each other's new version. An input that cannot be fetched is held too. So is one that imports from a package whose build was killed, usually because memory ran out, or whose download is damaged. All of this happens in a scratch copy, and your `flake.lock` only changes once a lock has passed.
 
 It works on the files git tracks, so `flake.lock` has to be one of them.
 
@@ -88,7 +88,7 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - id: update
-        run: nix run github:phycoforce/flake-gate/v0.8.5 -- update --ci --policy flake-gate.json
+        run: nix run github:phycoforce/flake-gate/v0.8.6 -- update --ci --policy flake-gate.json
       - if: steps.update.outputs.changed == 'true'
         run: |
           git config user.name 'github-actions[bot]'
@@ -109,7 +109,7 @@ A cache that does not answer only matters if something is missing that it might 
 ```nix
 # flake.nix
 inputs.flake-gate = {
-  url = "github:phycoforce/flake-gate/v0.8.5";
+  url = "github:phycoforce/flake-gate/v0.8.6";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -186,7 +186,7 @@ Exit codes, for both commands:
 | --- | --- |
 | `0` | `check`: nothing unexpected. `update`: done, held inputs included. |
 | `1` | `check`: violations, or the system does not evaluate. `update`: the run itself broke. |
-| `2` | Could not judge, for example because a package is missing while a cache is down. Nothing is blamed, and `update` changes nothing. `--wait 10m` gives an outage that long to pass first. After `--write-baseline` it also means that no baseline was written. |
+| `2` | Could not judge, for example because a package is missing while a cache is down, or because Nix does not work on this machine. Nothing is blamed, and `update` changes nothing. `--wait 10m` gives an outage that long to pass first. After `--write-baseline` it also means that no baseline was written. |
 
 `check --json FILE` writes the full result for scripts.
 
@@ -195,6 +195,7 @@ Exit codes, for both commands:
 - Linux, with `nix-command` and `flakes` enabled: `extra-experimental-features = nix-command flakes` in your `nix.conf`. Switching them on for one `nix run`, on its command line, is not enough, because flake-gate runs Nix too. Nix comes from your `PATH`.
 - nixpkgs 25.11 or newer, if you use `inputs.nixpkgs.follows`.
 - `check --cold` needs user namespaces if your configuration imports a file from a package that no cache has, because Nix then has to build it in the empty store. Ubuntu restricts them. `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them until the next restart. In a systemd service, settings such as `ProtectHostname`, `PrivateDevices` and `SystemCallFilter` can get in the way too.
+- `check --cold` puts the empty store into `$TMPDIR`. Without one that is `/tmp`, or `/var/lib` for root, because as root Nix 2.30 and newer refuse to build below a directory that others can write to. The store is deleted afterwards. If flake-gate itself is killed, a `flake-gate.*` stays there, which you can delete. Lix can leave an empty `nix-builds-*` there.
 - `check` is tested in CI under Nix 2.28 to 2.36 and Lix 2.93 to 2.96. Output it does not recognize is exit 2, not a guess.
 - `update` needs the flake and its `flake.lock` in a git repository, and a `toplevel` that starts with `.#`, or `.?submodules=1#`.
 - `update` uses submodules as they are checked out, and Nix needs all of them to be. In GitHub Actions, set `submodules: recursive` on `actions/checkout`. If one of your checks changes a file in a submodule, `update` stops, because it never writes there.
