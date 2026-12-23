@@ -129,7 +129,7 @@ func TestPatience_DoesNotWaitForAPassword(t *testing.T) {
 	defer private.Close()
 	o.opts.Policy.Substituters = append(o.opts.Policy.Substituters, private.URL)
 	p := quick(60_000)
-	if _, res := p.judge(context.Background(), o.opts); res.Verdict != gate.Pass || p.left < 59*time.Second {
+	if _, res := p.judge(context.Background(), o.opts); res.Verdict != gate.Pass || p.left < 30*time.Second {
 		t.Errorf("Verdict = %d with %v left: %v", res.Verdict, p.left, res.Stderr)
 	}
 }

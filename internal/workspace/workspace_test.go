@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func sh(t *testing.T, dir, script string) string {
@@ -410,5 +411,48 @@ func TestState_LeavesTheIndexAlone(t *testing.T) {
 	})
 	if got := status(t, s.Dir); err != nil || got != was {
 		t.Errorf("%v: status was\n%s\nis\n%s", err, was, got)
+	}
+}
+
+// A file that changes right after git looked at it keeps its time and size. Git
+// then goes by the age of the index, so a copy must not look younger.
+func TestAChangeWithinTheSameTick(t *testing.T) {
+	src := repo(t)
+	s := open(t, src)
+	// Leaves git the time and size only, like a clock that is too coarse.
+	for _, set := range [][]string{{"core.checkStat", "minimal"}, {"core.trustctime", "false"}} {
+		if out, err := exec.Command("git", "-C", s.Dir, "config", set[0], set[1]).CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	}
+	tick := time.Now().Add(-time.Hour).Truncate(time.Second)
+	file, index := filepath.Join(s.Dir, "same-size"), filepath.Join(s.Dir, ".git", "index")
+	at := func(name string) {
+		t.Helper()
+		if err := os.Chtimes(name, tick, tick); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, "one", s.Dir, "same-size")
+	at(file)
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	at(index)
+	before, err := s.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, "two", s.Dir, "same-size")
+	at(file)
+	if after, err := s.State(); err != nil || after == before {
+		t.Errorf("State does not see the change: %v", err)
+	}
+	was := s.good
+	if err := s.Staged(func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(); err != nil || s.good == was {
+		t.Errorf("Save does not see the change after Staged: %v", err)
 	}
 }
