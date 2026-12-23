@@ -256,7 +256,7 @@ func TestAPageIsNotACache(t *testing.T) {
 	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "<html>Log in</html>") }))
 	defer page.Close()
 	c := &Client{}
-	if h := c.CheckHealth(context.Background(), []string{page.URL}); h[0].Up || !h[0].NotACache {
+	if h := c.CheckHealth(context.Background(), []string{page.URL}); h[0].Up || h[0].Fix == "" {
 		t.Errorf("health = %+v", h[0])
 	}
 	if res := c.Probe(context.Background(), []Candidate{{Outs: []string{"a-x"}}}, []string{page.URL}); res[0].Served {

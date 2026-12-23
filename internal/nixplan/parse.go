@@ -54,6 +54,7 @@ var (
 	NetErrorRe = regexp.MustCompile(`^[[:space:]]*(● )?error: (Failed to open archive \(Source threw exception: error: )?unable to download '[^']+': (HTTP error (5[0-9]{2}|408|429)|[A-Z].*\((curl error code=)?[0-9]+\))|^[[:space:]]*(● )?error: Failed to fetch git repository '(https?|ssh|git):|API rate limit exceeded`)
 
 	re5xxEvidence   = regexp.MustCompile(`unable to download '(https?://[^/']+)[^']*': HTTP error ([0-9]{3})`)
+	reNoPassword    = regexp.MustCompile(`unable to download '(https?://[^']+)/(nix-cache-info|[0-9a-z]{32}\.narinfo)[^']*': HTTP error 401`)
 	reDaemonDied    = regexp.MustCompile(`Nix daemon disconnected unexpectedly|error: (async stream ended|stream ended unexpectedly)`)
 	reIgnoredSubs   = regexp.MustCompile(`ignoring untrusted flake configuration setting '(extra-)?(substituters|binary-caches)'`)
 	reCacheInfoDown = regexp.MustCompile(`unable to download '.*nix-cache-info'`)
@@ -195,8 +196,11 @@ type NetworkCheckResult struct {
 	// Incomplete: nix planned without a cache it could not reach. Its fetches
 	// then show up as builds, so what is not a build is still true.
 	Incomplete bool
-	Reason     string
-	Evidence   []string
+	// NoPassword is a cache that turned nix away when it asked for
+	// NoPasswordFor, so that nix gave up.
+	NoPassword, NoPasswordFor string
+	Reason                    string
+	Evidence                  []string
 }
 
 // CheckDegradedNetwork treats a substituter 5xx, a generic transport
@@ -207,6 +211,9 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		if anyLine(planText, NetErrorRe) {
 			evidence := append(fiveXXEvidence(planText), matchingLines(planText, NetErrorRe)...)
 			return NetworkCheckResult{CannotJudge: true, Reason: "nix failed on a network error, not on this lock", Evidence: uniqHead(evidence, 5)}
+		}
+		if m := reNoPassword.FindStringSubmatch(lastError(planText)); m != nil {
+			return NetworkCheckResult{CannotJudge: true, NoPassword: m[1], NoPasswordFor: m[2], Reason: "nix gave up because " + m[1] + " wants a password"}
 		}
 		if anyLine(planText, reDaemonDied) {
 			return NetworkCheckResult{CannotJudge: true, DaemonDied: true, Reason: "the nix daemon died mid-plan - infrastructure, not this lock", Evidence: uniqHead(fiveXXEvidence(planText), 5)}
@@ -220,6 +227,25 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		return NetworkCheckResult{Incomplete: true, Reason: "a substituter was unreachable while nix planned", Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5)}
 	}
 	return NetworkCheckResult{}
+}
+
+// TurnedAwayBy is the cache that wanted a password, if line says that.
+func TurnedAwayBy(line string) string {
+	if m := reNoPassword.FindStringSubmatch(line); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// lastError is the error nix ended with. It may go on after the others.
+func lastError(planText string) string {
+	last := ""
+	for line := range strings.Lines(planText) {
+		if reErrorLine.MatchString(line) {
+			last = line
+		}
+	}
+	return last
 }
 
 // IgnoredFlakeSubstituters reports whether nix refused the caches the flake

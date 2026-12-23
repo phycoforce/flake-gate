@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1253,5 +1254,276 @@ func TestRun_EvaluationWantedAnotherOutput(t *testing.T) {
 	})
 	if res.Verdict != Violation || len(res.Violations) != 1 || !strings.HasSuffix(res.Violations[0].Out, "-dev") {
 		t.Errorf("Verdict = %d, want lib's dev output missing: %v", res.Verdict, res.Stderr)
+	}
+}
+
+// The advice is about the cache that is in the way, and can be pasted.
+func TestRun_SaysWhatToDoAboutACache(t *testing.T) {
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer private.Close()
+	down := downServer(t).URL
+	plan := buildPlan("some-pkg-1.0")
+	for name, c := range map[string]struct {
+		subs      []string
+		permanent bool
+		says      string
+	}{
+		"down":                           {[]string{down + "/?priority=3"}, false, "curl -I " + down + "/nix-cache-info"},
+		"wants a password":               {[]string{private.URL}, true, private.URL + " wants a password"},
+		"one of each":                    {[]string{down, private.URL}, false, private.URL + " wants a password. Put it in the netrc-file of your nix.conf. Then re-run once every cache answers. To see for yourself: curl -I " + down + "/nix-cache-info"},
+		"with a password in the address": {[]string{strings.Replace(down, "://", "://me:secret@", 1)}, false, "curl -I " + down + "/nix-cache-info"},
+		"not on the web":                 {[]string{"s3://bucket"}, true, "Leave it out of the policy"},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText: plan, DerivationShowDocs: [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("o")+"-some-pkg-1.0"))}, Policy: testPolicy(t, c.subs, 2000, 25),
+		})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent != c.permanent || !strings.Contains(last, c.says) || strings.Contains(strings.Join(res.Stderr, ""), "secret") {
+			t.Errorf("%s: Verdict = %d, Permanent = %v: %s", name, res.Verdict, res.Permanent, res.Stderr)
+		}
+	}
+	// Up again by now, but nix planned without it.
+	for says, permanent := range map[string]bool{"HTTP error 401": true, "HTTP error 502": false} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText:           "warning: unable to download 'https://a/nix-cache-info': " + says + "\n" + plan,
+			DerivationShowDocs: [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("o")+"-some-pkg-1.0"))}, Policy: testPolicy(t, []string{private.URL}, 2000, 25),
+		})
+		if res.Verdict != CannotJudge || res.Permanent != permanent {
+			t.Errorf("nix said %s: Verdict = %d, Permanent = %v: %s", says, res.Verdict, res.Permanent, res.Stderr)
+		}
+	}
+}
+
+// With --cold nix does not go through the daemon, so it needs the password too.
+func TestRun_NixItselfHasNoPassword(t *testing.T) {
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer private.Close()
+	const narinfo = "/00000000000000000000000000000000.narinfo': HTTP error 401\n\n       response body:\n\n       no\n"
+	for name, c := range map[string]struct {
+		plan string
+		want Verdict
+		says string
+	}{
+		"a cache of the policy":                      {"error:\n       … while evaluating\n\n       error: unable to download '" + private.URL + narinfo, CannotJudge, private.URL + " wants a password. Put it"},
+		"another cache":                              {"error: unable to download 'https://other.example" + narinfo, CannotJudge, "netrc-file"},
+		"nix went on, and failed for another reason": {"error: unable to download '" + private.URL + narinfo + "error: option gone\n", Violation, "read the trace above"},
+		"an input": {"error: unable to download 'https://git.example/x.tar.gz': HTTP error 401\n", Violation, "read the trace above"},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: c.plan, NixRC: 1, Policy: testPolicy(t, []string{private.URL}, 2000, 25)})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != c.want || res.Permanent != (c.want == CannotJudge) || !strings.Contains(last, c.says) {
+			t.Errorf("%s: Verdict = %d, Permanent = %v: %s", name, res.Verdict, res.Permanent, last)
+		}
+	}
+}
+
+// The plan was made by a daemon that does not know this user's password.
+func TestRun_TheDaemonHasNoPassword(t *testing.T) {
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, password, _ := r.BasicAuth(); password != "token" {
+			w.WriteHeader(401)
+			return
+		}
+		cachetest.Answer(w, r, cachetest.Everything)
+	}))
+	defer private.Close()
+	netrc := t.TempDir() + "/netrc"
+	if err := os.WriteFile(netrc, []byte("default password token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan := buildPlan("some-pkg-1.0")
+	fetch := "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n  /nix/store/" + hash32("f") + "-x\n"
+	for name, c := range map[string]struct {
+		plan       string
+		sub        string
+		daemonFile string
+		trusted    bool
+		elsewhere  bool
+		cold       bool
+		want       Verdict
+		says       string
+	}{
+		"it would build":              {plan: plan, sub: private.URL, want: CannotJudge, says: "the nix daemon would compile what only comes from " + private.URL + ": some-pkg"},
+		"it reads the same file":      {plan: plan, sub: private.URL, daemonFile: netrc, want: CannotJudge, says: "re-run it later: the daemon remembers"},
+		"the same file, without it":   {plan: fetch, sub: private.URL, daemonFile: netrc, cold: true, want: Pass},
+		"it takes this user's":        {plan: plan, sub: private.URL, trusted: true, want: Pass},
+		"another machine will switch": {plan: plan, sub: private.URL, elsewhere: true, want: Pass},
+		"a cache for everyone":        {plan: plan, sub: allUpServer(t, 200).URL, want: Pass},
+		"a store without the daemon":  {plan: fetch, sub: private.URL, cold: true, want: Pass, says: "Make sure that /etc/nix/netrc has the password for " + private.URL + " too"},
+	} {
+		res := Run(context.Background(), &probe.Client{RetryPause: 1, NetrcFile: func() string { return netrc }}, stubHydraClient(), Input{
+			PlanText: c.plan, DerivationShowDocs: [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("o")+"-some-pkg-1.0"))}[:min(1, strings.Count(c.plan, ".drv")+strings.Count(c.plan, "will be built"))],
+			Policy: testPolicy(t, []string{c.sub}, 2000, 25), Elsewhere: c.elsewhere, Cold: c.cold,
+			NixConfig: func() (nixconf.Sources, bool) {
+				conf := nixconf.Settings{"substituters": {c.sub}}
+				daemon := nixconf.Settings{"substituters": {c.sub}, "netrc-file": strings.Fields(c.daemonFile)}
+				return nixconf.Sources{Client: conf, Daemon: daemon, Untrusted: !c.trusted}, true
+			},
+		})
+		joined := strings.Join(res.Stderr, "\n")
+		if res.Verdict != c.want || res.Permanent != (c.want == CannotJudge && c.daemonFile == "") || !strings.Contains(joined, c.says) || c.says == "" && joined != "" {
+			t.Errorf("%s: Verdict = %d, want %d: %s", name, res.Verdict, c.want, joined)
+		}
+	}
+}
+
+// It says that it is up, and nothing about the package.
+func TestRun_ACacheThatDoesNotAnswerAboutAPackage(t *testing.T) {
+	plan := buildPlan("some-pkg-1.0")
+	for status, permanent := range map[int]bool{401: true, 503: false} {
+		cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ".narinfo") {
+				w.WriteHeader(status)
+				return
+			}
+			cachetest.Answer(w, r, cachetest.Nothing)
+		}))
+		defer cache.Close()
+		for _, writeBaseline := range []bool{false, true} {
+			res := Run(context.Background(), &probe.Client{RetryPause: 1}, stubHydraClient(), Input{
+				PlanText: plan, DerivationShowDocs: [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("o")+"-some-pkg-1.0"))},
+				Policy: testPolicy(t, []string{cache.URL}, 2000, 25), WriteBaseline: writeBaseline,
+			})
+			if res.Verdict != CannotJudge || res.Permanent != permanent {
+				t.Errorf("%d, baseline %v: Verdict = %d, Permanent = %v: %v", status, writeBaseline, res.Verdict, res.Permanent, res.Stderr)
+			}
+		}
+	}
+}
+
+func TestRun_TooManyBuildsWithoutAPassword(t *testing.T) {
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer private.Close()
+	for sub, want := range map[string]string{private.URL: "wants a password", allUpServer(t, 404).URL: "raise maxBuilds"} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: buildPlan("a-1", "b-1"), Policy: testPolicy(t, []string{sub}, 1, 25)})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent != (sub == private.URL) || !strings.Contains(last, want) {
+			t.Errorf("%s: Verdict = %d, Permanent = %v: %s", want, res.Verdict, res.Permanent, last)
+		}
+	}
+}
+
+// Nix was turned away and flake-gate was not, or by a cache no policy names.
+func TestRun_WhoLacksThePassword(t *testing.T) {
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, password, _ := r.BasicAuth(); password != "token" {
+			w.WriteHeader(401)
+			return
+		}
+		cachetest.Answer(w, r, cachetest.Nothing)
+	}))
+	defer private.Close()
+	netrc := t.TempDir() + "/netrc"
+	plan := buildPlan("some-pkg-1.0")
+	warning := "warning: unable to download '" + private.URL + "/nix-cache-info': HTTP error 401\n"
+	gaveUp := "error: unable to download '" + private.URL + "/00000000000000000000000000000000.narinfo': HTTP error 401\n"
+	for name, c := range map[string]struct {
+		login     string
+		untrusted bool
+		cold      bool
+		says      string // "" if nobody knows
+	}{
+		"this user":                     {login: "machine a password x", says: "has none for 127.0.0.1"},
+		"this user, who has an old one": {login: "machine 127.0.0.1 password old", untrusted: true, says: "refuses the password"},
+		"the daemon":                    {login: "machine 127.0.0.1 password token", untrusted: true, says: "put the password for " + private.URL + " in /etc/nix/netrc"},
+		"nobody, nix got in by now":     {login: "machine 127.0.0.1 password token"},
+		"nobody, and not the daemon":    {login: "machine 127.0.0.1 password token", untrusted: true, cold: true},
+	} {
+		if err := os.WriteFile(netrc, []byte(c.login), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for rc, text := range []string{warning + plan, gaveUp} {
+			res := Run(context.Background(), &probe.Client{RetryPause: 1, NetrcFile: func() string { return netrc }}, stubHydraClient(), Input{
+				PlanText: text, NixRC: rc, Cold: c.cold, Policy: testPolicy(t, []string{allUpServer(t, 404).URL}, 2000, 25),
+				DerivationShowDocs: [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("o")+"-some-pkg-1.0"))},
+				NixConfig:          func() (nixconf.Sources, bool) { return nixconf.Sources{Untrusted: c.untrusted}, true },
+			})
+			if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent != (c.says != "") || !strings.Contains(last, c.says) {
+				t.Errorf("%s, exit %d: Verdict = %d, Permanent = %v: %s", name, rc, res.Verdict, res.Permanent, last)
+			}
+		}
+	}
+}
+
+func TestRun_PrintsNoPassword(t *testing.T) {
+	down := downServer(t).URL
+	with := strings.Replace(down, "://", "://me:secret@", 1)
+	plan := buildPlan("some-pkg-1.0")
+	for rc, text := range []string{"warning: unable to download '" + with + "/nix-cache-info': HTTP error 503\n" + plan, "error: unable to download '" + with + "/x.narinfo': HTTP error 503\n", "error: cannot use '" + with + "'\n"} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{
+			PlanText: text, NixRC: rc, Policy: testPolicy(t, []string{with, "https://me:se/secret@a"}, 2000, 25),
+			DerivationShowDocs: [][]byte{[]byte(drvJSON(firstKey(plan), "", "", "", hash32("o")+"-some-pkg-1.0"))},
+		})
+		if joined := strings.Join(res.Stderr, "\n") + res.Reason; strings.Contains(joined, "secret") || !strings.Contains(joined, "me:xxxxx@") {
+			t.Errorf("exit %d: %s", rc, joined)
+		}
+	}
+}
+
+// Each output comes from another cache, and the daemon gets into one only. One
+// package is enough to find out.
+func TestRun_TheDaemonGetsIntoOneOfTwoCaches(t *testing.T) {
+	var strangers atomic.Int64
+	cache := func(ending string, private bool) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, _, in := r.BasicAuth(); private && !in {
+				strangers.Add(1)
+				w.WriteHeader(401)
+				return
+			}
+			cachetest.Answer(w, r, func(hash string) bool { return strings.HasSuffix(hash, ending) })
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	subs := []string{cache("0", false), cache("1", true)}
+	netrc := t.TempDir() + "/netrc"
+	if err := os.WriteFile(netrc, []byte("default password token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var names, drvs []string
+	for _, n := range []string{"a", "b", "c", "d"} {
+		names = append(names, "lib"+n+"-1.0")
+	}
+	plan := buildPlan(names...)
+	for i, n := range names {
+		id := strings.Repeat(string(n[3]), 31)
+		drvs = append(drvs, `"`+hash32("p"+itoa(i)+n)+"-"+n+`":{"system":"x86_64-linux","outputs":{"out":{"path":"`+id+`0-`+n+`"},"dev":{"path":"`+id+`1-`+n+`-dev"}}}`)
+	}
+	res := Run(context.Background(), &probe.Client{RetryPause: 1, NetrcFile: func() string { return netrc }}, stubHydraClient(), Input{
+		PlanText: plan, Policy: testPolicy(t, subs, 2000, 25), DerivationShowDocs: [][]byte{[]byte(`{"version":4,"derivations":{` + strings.Join(drvs, ",") + `}}`)},
+		NixConfig: func() (nixconf.Sources, bool) {
+			conf := nixconf.Settings{"substituters": subs}
+			return nixconf.Sources{Client: conf, Daemon: conf, Untrusted: true}, true
+		},
+	})
+	if res.Verdict != CannotJudge || !strings.Contains(res.Reason, "only comes from "+subs[1]+": liba libb libc libd") {
+		t.Errorf("Verdict = %d: %s", res.Verdict, res.Reason)
+	}
+	if n := strangers.Load(); n != 1 {
+		t.Errorf("asked %d times without the login", n)
+	}
+}
+
+// The cache is busy when asked about one row. It only matters if the row does.
+func TestRun_NoAnswerAboutWhatNeverCounts(t *testing.T) {
+	for silentAbout, want := range map[string]Verdict{"nixos-system-x": Violation, "tolerated-1.0": Violation, "missing-1.0": CannotJudge} {
+		names := []string{"nixos-system-x", "tolerated-1.0", "missing-1.0"}
+		cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, hash32(silentAbout)+".narinfo") {
+				w.WriteHeader(429)
+				return
+			}
+			cachetest.Answer(w, r, cachetest.Nothing)
+		}))
+		defer cache.Close()
+		var drvs []string
+		for i, n := range names {
+			drvs = append(drvs, `"`+hash32("p"+itoa(i)+n)+"-"+n+`":{"system":"x86_64-linux","outputs":{"out":{"path":"`+hash32(n)+`-`+n+`"}}}`)
+		}
+		res := Run(context.Background(), &probe.Client{RetryPause: 1}, stubHydraClient(), Input{
+			PlanText: buildPlan(names...), Policy: testPolicy(t, []string{cache.URL}, 2000, 25), Baseline: baseline.Load("tolerated\n"),
+			DerivationShowDocs: [][]byte{[]byte(`{"version":4,"derivations":{` + strings.Join(drvs, ",") + `}}`)},
+		})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != want || want == CannotJudge && !strings.Contains(last, "curl -I "+cache.URL+"/"+hash32(silentAbout)+".narinfo") {
+			t.Errorf("silent about %s: Verdict = %d, want %d: %s", silentAbout, res.Verdict, want, last)
+		}
 	}
 }

@@ -108,8 +108,32 @@ func TestConfigSources_UnreadableNixConfig(t *testing.T) {
 }
 
 func TestSettingsIn(t *testing.T) {
-	got := settingsIn(strings.Fields("--override-input nixpkgs x --option extra-substituters https://a --extra-trusted-public-keys k:x --impure --no-require-sigs --substituters https://b --option cores"))
-	if want := "--option extra-substituters https://a --extra-trusted-public-keys k:x --no-require-sigs --substituters https://b"; strings.Join(got, " ") != want {
+	got := settingsIn(strings.Fields("--override-input nixpkgs x --option extra-substituters https://a --extra-trusted-public-keys k:x --impure --no-require-sigs --substituters https://b --netrc-file /n --option cores"))
+	if want := "--option extra-substituters https://a --extra-trusted-public-keys k:x --no-require-sigs --substituters https://b --netrc-file /n"; strings.Join(got, " ") != want {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Lix has no "store info".
+func TestConfigSources_AsksLixWhoIsTrusted(t *testing.T) {
+	dir := t.TempDir()
+	stub := "#!/bin/sh\ncase \"$1 $2\" in 'config show') echo '{}' ;; 'store ping') echo '{\"trusted\":false}' ;; *) exit 1 ;; esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if s, ok := ConfigSources(context.Background(), dir, true, nil); !ok || !s.Untrusted {
+		t.Errorf("got %+v, %v, want an untrusted user", s, ok)
+	}
+}
+
+func TestNetrcFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\necho \"/$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if got := NetrcFile(context.Background(), dir, []string{"--impure", "--option", "netrc-file", "/n"}); got != "/config show netrc-file --option netrc-file /n" {
 		t.Errorf("got %q", got)
 	}
 }

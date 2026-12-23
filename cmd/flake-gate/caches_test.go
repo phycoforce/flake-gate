@@ -138,3 +138,36 @@ func TestExecuteGate_WriteBaselineAsksAboutEverything(t *testing.T) {
 		}
 	}
 }
+
+// Nix still uses a cache that no policy can name usefully, and a baseline
+// measured without it would tolerate all it has.
+func TestExecuteGate_WriteBaselineKeepsCachesOnlyNixCanAsk(t *testing.T) {
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { cachetest.Answer(w, r, cachetest.Everything) }))
+	defer cache.Close()
+	dir := t.TempDir()
+	stub := `#!/bin/sh
+echo "$*" >>'` + dir + `/log'
+case "$1 $2" in
+"config show") echo '{"substituters":{"value":["https://public.example","s3://mine","s3://own"]}}' ;;
+"eval "*) echo '{"extra-substituters":["s3://flake"]}' ;;
+*) exit 1 ;;
+esac
+`
+	for name, data := range map[string]string{"nix": stub, "flake.nix": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for accept, want := range map[bool]string{false: cache.URL + " s3://mine", true: cache.URL + " s3://mine s3://flake"} {
+		pol, err := policy.Policy{Toplevel: ".#x", Substituters: []string{cache.URL}, OwnCache: "s3://own", AcceptFlakeConfig: accept}.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(filepath.Join(dir, "log"))
+		executeGate(context.Background(), executeOptions{Repo: dir, Policy: pol, WriteBaseline: true})
+		if log := slurp(filepath.Join(dir, "log")); !strings.Contains(log, "--option substituters "+want+" --log-format") {
+			t.Errorf("accept %v: want %q in\n%s", accept, want, log)
+		}
+	}
+}

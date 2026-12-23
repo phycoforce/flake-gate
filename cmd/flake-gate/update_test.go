@@ -159,7 +159,7 @@ func TestExecuteUpdate_KeepsGoodInputsAndHoldsTheBrokenOne(t *testing.T) {
 	if got := slurp(filepath.Join(r.repo, "flake.nix")); got != "generated for new old new\n" {
 		t.Errorf("flake.nix = %q, want it regenerated for the final lock", got)
 	}
-	want := "subject\n\nkept: a -> new\nkept: c -> new\nheld: b (unserved: pkg-b - Hydra inconclusive, run task hydra-check before re-baselining)\n"
+	want := "subject\n\nkept: a -> new\nkept: c -> new\nheld: b (unserved: pkg-b - Hydra inconclusive, run task hydra-check pkg-b before re-baselining)\n"
 	if got := slurp(filepath.Join(r.out, "commit-message.txt")); got != want {
 		t.Errorf("commit message\n got:  %q\n want: %q", got, want)
 	}

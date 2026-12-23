@@ -159,9 +159,6 @@ func TestLoad_AppliesDefaults(t *testing.T) {
 	if !c.ConfigArtifactRE.MatchString("etc") || !c.KmodClosureRE.MatchString("linux-6.18.68-modules-shrunk") {
 		t.Fatalf("artifact pattern defaults not applied")
 	}
-	if c.Commands.CheckTip == "" || c.Commands.WriteBaseline == "" || c.Commands.HydraCheck == "" {
-		t.Fatalf("command defaults not applied: %+v", c.Commands)
-	}
 	if c.AcceptFlakeConfig {
 		t.Fatalf("acceptFlakeConfig must stay opt-in")
 	}
@@ -179,7 +176,7 @@ func TestLoad_PolicyOverridesDefaults(t *testing.T) {
 	if !c.AcceptFlakeConfig || c.ConfigArtifactRE.MatchString("etc") || c.KmodClosureRE.MatchString("linux-6.18.68-modules") {
 		t.Fatalf("policy values not honoured: %+v", c.Policy)
 	}
-	if c.Commands.HydraCheck != "just hydra" || c.Commands.CheckTip == "" {
+	if c = c.WithCommands("gate check", ""); c.Commands.HydraCheck != "just hydra" || c.Commands.WriteBaseline != "gate check --write-baseline --cold" {
 		t.Fatalf("commands must default one by one: %+v", c.Commands)
 	}
 }
@@ -301,5 +298,49 @@ func TestLoad_UnknownKeyIsAnError(t *testing.T) {
 func TestMatchBlock_HintIsOptional(t *testing.T) {
 	if hint, blocked := MatchBlock([]BlockEntry{{Prefix: "mesa"}}, "mesa-demos"); !blocked || hint != "" {
 		t.Fatalf("got %q, %v", hint, blocked)
+	}
+}
+
+func TestWithCommands_FollowTheJobset(t *testing.T) {
+	for _, x := range []struct{ jobset, branch, tip, hydraCheck string }{
+		{"nixos/unstable", "", "github:NixOS/nixpkgs/<branch>", "nix run nixpkgs#hydra-check --"},
+		{"nixos/unstable", "github:NixOS/nixpkgs/nixos-26.11", "github:NixOS/nixpkgs/nixos-26.11", "nix run nixpkgs#hydra-check --"},
+		{"nixos/release-26.11", "", "github:NixOS/nixpkgs/nixos-26.11", "nix run nixpkgs#hydra-check -- --channel nixos/release-26.11"},
+		{"mine/main", "", "github:NixOS/nixpkgs/<branch>", "nix run nixpkgs#hydra-check -- --channel mine/main"},
+	} {
+		c, err := Policy{Toplevel: ".#x", Hydra: HydraConfig{Jobset: x.jobset}}.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := c.WithCommands("gate check", x.branch).Commands
+		if got.CheckTip != "gate check -- --override-input nixpkgs "+x.tip || got.HydraCheck != x.hydraCheck {
+			t.Errorf("%+v: %+v", x, got)
+		}
+	}
+}
+
+func TestCompile_AddressesNeedAScheme(t *testing.T) {
+	for name, p := range map[string]Policy{
+		"substituters[1]": {Substituters: []string{"https://a", "cache.nixos.org"}},
+		"ownCache":        {OwnCache: "me.cachix.org"},
+		"hydra.url":       {Hydra: HydraConfig{URL: "hydra.nixos.org"}},
+	} {
+		p.Toplevel = ".#x"
+		if _, err := p.Compile(); err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "https://") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := (Policy{Toplevel: ".#x", OwnCache: "me:secret@a"}).Compile(); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Errorf("got %v", err)
+	}
+	c, err := Policy{Toplevel: ".#x", Substituters: []string{"http://a", "s3://b", "/mnt/cache"}, OwnCache: "/mnt/cache"}.Compile()
+	if err != nil {
+		t.Errorf("nix takes all of these: %v", err)
+	}
+	if _, err := ApplyEnv(c, func(string) string { return "" }); err != nil {
+		t.Error(err)
+	}
+	if _, err := ApplyEnv(c, func(name string) string { return map[string]string{"FLAKE_GATE_HYDRA": "hydra.nixos.org"}[name] }); err == nil {
+		t.Error("FLAKE_GATE_HYDRA without https:// was taken")
 	}
 }

@@ -105,7 +105,7 @@ func runCheck(args []string) int {
 		return 1
 	}
 
-	pol, err := loadPolicy(a.PolicyPath)
+	pol, err := loadPolicy(a.PolicyPath, a.Repo)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "flake-gate:", err)
 		if a.JSONPath != "" {
@@ -128,7 +128,7 @@ func runCheck(args []string) int {
 	return code
 }
 
-func loadPolicy(flagPath string) (policy.Compiled, error) {
+func loadPolicy(flagPath, repo string) (policy.Compiled, error) {
 	path, err := policy.ResolvePath(flagPath, os.Getenv)
 	if err != nil {
 		return policy.Compiled{}, err
@@ -137,7 +137,8 @@ func loadPolicy(flagPath string) (policy.Compiled, error) {
 	if err != nil {
 		return policy.Compiled{}, err
 	}
-	return policy.ApplyEnv(pol, os.Getenv)
+	pol, err = policy.ApplyEnv(pol, os.Getenv)
+	return pol.WithCommands(checkCommand(flagPath, repo), lockfile.RootNixpkgsBranch(filepath.Join(repo, "flake.lock"))), err
 }
 
 type executeOptions struct {
@@ -156,6 +157,25 @@ type executeOptions struct {
 
 // retryPause is how long to wait before asking a server again.
 var retryPause = time.Second
+
+// onlyNixCanAsk lists the caches nix is configured with that no policy can name
+// usefully. Without them, what they have would be recorded in the baseline.
+func onlyNixCanAsk(ctx context.Context, opts executeOptions) []string {
+	sources, ok := nixexec.ConfigSources(ctx, opts.Repo, !isHere(opts.Policy.Toplevel), opts.ExtraArgs)
+	if !ok {
+		return nil
+	}
+	if !opts.Policy.AcceptFlakeConfig {
+		sources.Flake = nil
+	}
+	return slices.DeleteFunc(nixconf.Without(sources.Effective("").Substituters, append(slices.Clone(opts.Policy.Substituters), opts.Policy.OwnCache)),
+		func(s string) bool { return !probe.OffWeb(s) })
+}
+
+// newProbe asks caches with the passwords nix has for them.
+func newProbe(ctx context.Context, repo string, args []string) *probe.Client {
+	return &probe.Client{RetryPause: retryPause, NetrcFile: func() string { return nixexec.NetrcFile(ctx, repo, args) }}
+}
 
 func inCI() bool { v := os.Getenv("CI"); return v != "" && v != "false" && v != "0" }
 
@@ -193,6 +213,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 			}
 		}
 		substituters = subOverride
+		subOverride = append(slices.Clone(subOverride), onlyNixCanAsk(ctx, opts)...)
 	}
 
 	dryRun := nixexec.DryRunOptions{
@@ -210,7 +231,7 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	plan := nixplan.Parse(stderrText)
 
 	if opts.Probe == nil {
-		opts.Probe = &probe.Client{RetryPause: retryPause}
+		opts.Probe = newProbe(ctx, opts.Repo, opts.ExtraArgs)
 	}
 	if opts.Built == nil {
 		opts.Built = evalBuilds{}
@@ -441,7 +462,7 @@ func writeJSONResult(path string, exitCode int, result gate.Result) error {
 		})
 	}
 	for _, h := range result.Health {
-		out.Health = append(out.Health, jsonHealth{URL: h.Sub, Up: h.Up, Status: h.Code})
+		out.Health = append(out.Health, jsonHealth{URL: nixconf.Shown(h.Sub), Up: h.Up, Status: h.Code})
 	}
 	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {

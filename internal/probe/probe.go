@@ -5,7 +5,6 @@ package probe
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -16,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/phycoforce/flake-gate/internal/nixconf"
 )
 
 // Candidate is one BUILD row classified "check" with a resolvable output.
@@ -32,6 +33,8 @@ type Result struct {
 	Subs   []string // the caches it takes, if served
 	Out    string   // the first output no cache has, else the main one
 	System string
+	// Unanswered are caches that did not say whether they have Out.
+	Unanswered []Health
 }
 
 // Health is one substituter's reachability, probed once before any verdict
@@ -41,8 +44,10 @@ type Health struct {
 	Up  bool
 	// Code is "HTTP <status>", or what is wrong.
 	Code string
-	// NotACache: it answers, so waiting will not help.
-	NotACache bool
+	// Fix is what to do about it. Empty if it may just be an outage.
+	Fix string
+	// Asked is what it gave no answer about, if not nix-cache-info.
+	Asked string
 }
 
 // Client lets tests inject a short-timeout http.Client against httptest
@@ -55,7 +60,14 @@ type Client struct {
 
 	RetryPause time.Duration // default 1s, longer with each try
 
+	// NetrcFile names the file nix has passwords in. Asked at most once.
+	NetrcFile func() string
+
 	found sync.Map // narinfos by cache and hash
+
+	netrcOnce            sync.Once
+	netrcPath, netrcText string
+	netrcErr             error
 }
 
 func (c *Client) client() *http.Client {
@@ -97,18 +109,42 @@ func (c *Client) CheckHealth(ctx context.Context, subs []string) []Health {
 }
 
 func (c *Client) checkOne(ctx context.Context, sub string) Health {
+	if OffWeb(sub) {
+		return Health{Sub: sub, Code: "not on the web", Fix: "flake-gate cannot ask " + sub + ", only http:// and https:// caches. Leave it out of the policy: nix still uses it, and what it has does not count as a build."}
+	}
 	status, body, err := c.get(ctx, c.healthTimeout(), sub, "nix-cache-info")
 	switch {
 	case err != nil:
-		return Health{Sub: sub, Code: "no response"}
+		return c.silent(sub, "", err)
 	case status != 200:
-		return Health{Sub: sub, Code: "HTTP " + strconv.Itoa(status)}
+		return c.silent(sub, "", httpStatus(status))
 	case body != packed && !strings.Contains(body, "StoreDir:") && !strings.Contains(body, "WantMassQuery:") && !strings.Contains(body, "Priority:"):
 		// A login page, or the page about a cache instead of the cache.
-		return Health{Sub: sub, Code: "answers, but is not a binary cache", NotACache: true}
+		return Health{Sub: sub, Code: "answers, but is not a binary cache", Fix: nixconf.Shown(sub) + " is not the address of a binary cache - correct it in the policy."}
 	}
 	return Health{Sub: sub, Up: true, Code: "200"}
 }
+
+// silent describes a cache that gave no answer about what was asked.
+func (c *Client) silent(sub, asked string, err error) Health {
+	h := Health{Sub: sub, Code: "no response", Asked: asked}
+	var status httpStatus
+	if errors.As(err, &status) {
+		h.Code = status.Error()
+	}
+	if status == 401 {
+		h.Code += ", wants a password"
+		h.Fix = c.PasswordFix(sub)
+	}
+	if asked != "" {
+		h.Code += ", for " + asked
+	}
+	return h
+}
+
+type httpStatus int
+
+func (s httpStatus) Error() string { return "HTTP " + strconv.Itoa(int(s)) }
 
 // Probe asks the substituters, in order, for the outputs of every candidate.
 // One missing output is enough for nix to build all of them. Returns exactly
@@ -125,8 +161,13 @@ func (c *Client) probeOne(ctx context.Context, cand Candidate, subs []string) Re
 	res := Result{Drv: cand.Drv, System: cand.System}
 outputs:
 	for _, out := range cand.Outs {
+		res.Unanswered = nil
 		for _, sub := range subs {
-			if _, found, _ := c.narinfo(ctx, sub, out); found {
+			_, found, err := c.narinfo(ctx, sub, out)
+			if err != nil && !errors.Is(err, errNotNarinfo) {
+				res.Unanswered = append(res.Unanswered, c.silent(sub, NarinfoOf(out), err))
+			}
+			if found {
 				if !slices.Contains(res.Subs, sub) {
 					res.Subs = append(res.Subs, sub)
 				}
@@ -136,7 +177,7 @@ outputs:
 		res.Subs, res.Out = nil, out
 		return res
 	}
-	res.Served, res.Out = true, cand.Outs[0]
+	res.Served, res.Out, res.Unanswered = true, cand.Outs[0], nil
 	return res
 }
 
@@ -160,7 +201,7 @@ type Refused struct {
 // The plan counts what a cache has, or once had, whoever signed it.
 func (c *Client) CheckFetched(ctx context.Context, paths, subs, keys []string) Fetched {
 	failures := map[string]*atomic.Int32{} // in a row
-	for _, h := range c.CheckHealth(ctx, slices.DeleteFunc(slices.Clone(subs), offWeb)) {
+	for _, h := range c.CheckHealth(ctx, slices.DeleteFunc(slices.Clone(subs), OffWeb)) {
 		failures[h.Sub] = &atomic.Int32{}
 		if !h.Up {
 			failures[h.Sub].Store(giveUpAfter)
@@ -189,7 +230,7 @@ func (c *Client) checkFetched(ctx context.Context, p string, subs, keys []string
 	var refused *Refused
 	unclear := false
 	for _, sub := range subs {
-		if offWeb(sub) || failures[sub].Load() >= giveUpAfter {
+		if OffWeb(sub) || failures[sub].Load() >= giveUpAfter {
 			unclear = true
 			continue
 		}
@@ -215,8 +256,8 @@ func (c *Client) checkFetched(ctx context.Context, p string, subs, keys []string
 	return Fetched{Refused: []Refused{*refused}}
 }
 
-// offWeb: nix can also fetch from s3://, ssh:// and file://.
-func offWeb(sub string) bool {
+// OffWeb reports a cache only nix can ask: it can also fetch from s3://, ssh:// and file://.
+func OffWeb(sub string) bool {
 	return !strings.HasPrefix(sub, "http://") && !strings.HasPrefix(sub, "https://")
 }
 
@@ -243,7 +284,7 @@ func (c *Client) narinfo(ctx context.Context, sub, storePath string) (narinfo, b
 	var body string
 	var err error
 	for try := 1; ; try++ {
-		status, body, err = c.get(ctx, c.probeTimeout(), sub, hash+".narinfo")
+		status, body, err = c.get(ctx, c.probeTimeout(), sub, NarinfoOf(storePath))
 		if err == nil && status != 429 && status < 500 || try == 3 || ctx.Err() != nil {
 			break
 		}
@@ -262,15 +303,18 @@ func (c *Client) narinfo(ctx context.Context, sub, storePath string) (narinfo, b
 			n = narinfo{storePath: storePath, ca: true}
 		}
 		if hashOf(n.storePath) != hash {
-			return narinfo{}, false, errors.New("not a narinfo")
+			return narinfo{}, false, errNotNarinfo
 		}
 		c.found.Store(key, n)
 		return n, true, nil
 	case 404, 403: // S3 says 403 for a missing file
 		return narinfo{}, false, nil
 	}
-	return narinfo{}, false, fmt.Errorf("HTTP %d", status)
+	return narinfo{}, false, httpStatus(status)
 }
+
+// errNotNarinfo is a server that answers 200 to everything, so it has nothing.
+var errNotNarinfo = errors.New("not a narinfo")
 
 func (c *Client) retryPause() time.Duration {
 	if c.RetryPause > 0 {
@@ -290,7 +334,16 @@ func (c *Client) get(ctx context.Context, timeout time.Duration, sub, name strin
 	if err != nil {
 		return 0, "", err
 	}
-	resp, err := c.client().Do(req)
+	c.authorize(req)
+	client := *c.client()
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		c.authorize(req) // net/http would send the first host's login to its subdomains
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err
 	}
@@ -319,6 +372,9 @@ func each(n, limit int, f func(int)) {
 	}
 	wg.Wait()
 }
+
+// NarinfoOf is what a cache calls the description of a path.
+func NarinfoOf(storePath string) string { return hashOf(storePath) + ".narinfo" }
 
 // hashOf returns the store hash of an output path.
 func hashOf(out string) string {
