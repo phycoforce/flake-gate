@@ -37,6 +37,7 @@ case "$1 $2" in
 	echo "${STUB_UPDATE_SAYS:-updated}" >&2
 	;;
 "flake metadata")
+	[ -z "$STUB_METADATA_KILLED" ] || kill -KILL $$
 	exit "${STUB_METADATA_RC:-0}"
 	;;
 "derivation show")
@@ -44,6 +45,7 @@ case "$1 $2" in
 	printf '{"version":4,"derivations":{'
 	sep=
 	for d; do
+		case $d in /*) ;; *) continue ;; esac
 		n=${d##*/}
 		printf '%s"%s":{"system":"x86_64-linux","outputs":{"out":{"path":"%s"}}}' "$sep" "$n" "${n%.drv}"
 		sep=,
@@ -281,7 +283,7 @@ func TestExecuteUpdate_ALockChangedByACheckIsJudgedAgain(t *testing.T) {
 func TestExecuteUpdate_ACheckMayFailOnceByAccident(t *testing.T) {
 	r := newRig(t)
 	flag := filepath.Join(t.TempDir(), "flag")
-	r.pol.Update.Checks = []policy.Check{{Name: "flaky", Run: "[ -e " + flag + " ] || { touch " + flag + "; false; }"}}
+	r.pol.Update.Checks = []policy.Check{{Name: "flaky", Run: "[ -e '" + flag + "' ] || { touch '" + flag + "'; false; }"}}
 	if code, err := r.run(t, updateArgs{}); code != 0 || err != nil || r.state(t) != "new new new" {
 		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
 	}
@@ -290,7 +292,7 @@ func TestExecuteUpdate_ACheckMayFailOnceByAccident(t *testing.T) {
 func TestExecuteUpdate_ACheckThatFailsOnTheCurrentLockToo(t *testing.T) {
 	r := newRig(t)
 	runs := filepath.Join(t.TempDir(), "runs")
-	r.pol.Update.Checks = []policy.Check{{Name: "lint", Run: "echo >>" + runs + "; echo junk >flake.nix; false"}}
+	r.pol.Update.Checks = []policy.Check{{Name: "lint", Run: "echo >>'" + runs + "'; echo junk >flake.nix; false"}}
 	if code, err := r.run(t, updateArgs{CI: true}); code != 0 || err != nil || r.state(t) != "old old old" {
 		t.Fatalf("code %d, err %v, lock %s", code, err, r.state(t))
 	}
@@ -337,7 +339,7 @@ func TestExecuteUpdate_BadOutputPathFailsBeforeTheWork(t *testing.T) {
 func TestJudge_InterruptStopsTheWholeCheck(t *testing.T) {
 	r := newRig(t)
 	pidfile := filepath.Join(r.out, "pid")
-	r.pol.Update.Checks = []policy.Check{{Name: "slow", Run: "sleep 60 & echo $! >" + pidfile + "; wait"}}
+	r.pol.Update.Checks = []policy.Check{{Name: "slow", Run: "sleep 60 & echo $! >'" + pidfile + "'; wait"}}
 	pol, err := r.pol.Compile()
 	if err != nil {
 		t.Fatal(err)
@@ -385,6 +387,105 @@ func TestExecuteUpdate_ReadsAnUntrackedBaseline(t *testing.T) {
 	}
 }
 
+// The parent of a symlink is not the one in its path, where another flake is.
+func TestExecuteUpdate_ReadsTheBaselineOfTheRightFlake(t *testing.T) {
+	r := newRig(t, "b")
+	other := t.TempDir()
+	if err := os.Mkdir(filepath.Join(r.repo, "hosts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(r.repo, "hosts"), filepath.Join(other, "hosts")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "flake-gate-baseline.txt"), []byte("pkg-b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := r.pol.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(other, "hosts"))
+	if code, err := executeUpdate(context.Background(), updateArgs{Repo: ".."}, pol); code != 0 || err != nil || r.state(t) != "new old new" {
+		t.Errorf("code %d, err %v, lock %s, want b held", code, err, r.state(t))
+	}
+}
+
+func TestExecuteUpdate_InASubdirectory(t *testing.T) {
+	r := newRig(t, "b")
+	sub := filepath.Join(r.repo, "hosts", "a")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.repo, "flake-gate-baseline.txt"), []byte("pkg-b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := r.pol.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
+	if code, err := executeUpdate(context.Background(), updateArgs{Repo: "."}, pol); code != 0 || err != nil || r.state(t) != "new new new" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	// Nix does not look above a repository, and this one is not ours to change.
+	if err := os.WriteFile(filepath.Join(r.repo, "flake.lock"), []byte(stubLock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", "../a").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if code, err := executeUpdate(context.Background(), updateArgs{Repo: "."}, pol); code != 1 || err == nil || !strings.Contains(err.Error(), "there is no flake.nix in .,") || r.state(t) != "old old old" {
+		t.Errorf("in a repository of its own: code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if err := os.RemoveAll(filepath.Join(sub, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	rm := exec.Command("git", "rm", "-q", "--cached", "../../flake.lock")
+	if out, err := rm.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := executeUpdate(context.Background(), updateArgs{Repo: "."}, pol); err == nil || !strings.HasSuffix(err.Error(), " run: cd ../.. && nix flake lock && git add flake.lock") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestExecuteUpdate_AStoppedBuildIsNoBrokenLock(t *testing.T) {
+	r := newRig(t)
+	nix := filepath.Join(filepath.Dir(r.log), "nix")
+	if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), `*--no-link*) exit`, `*--no-link*) kill -KILL $$; exit`, 1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := r.run(t, updateArgs{Build: true}); code != 1 || err == nil || strings.Contains(err.Error(), "does not build") || r.state(t) != "old old old" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+}
+
+func TestExecuteUpdate_AnInterruptedBuildIsNoBrokenLock(t *testing.T) {
+	r := newRig(t)
+	nix, ready := filepath.Join(filepath.Dir(r.log), "nix"), filepath.Join(r.out, "ready")
+	stub := strings.Replace(slurp(nix), `*--no-link*) exit`, `*--no-link*) trap "touch '`+ready+`.asked'; exit 1" TERM; touch '`+ready+`'; for i in $(seq 5000); do sleep 0.01; done; exit`, 1)
+	if err := os.WriteFile(nix, []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := r.pol.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for _, err := os.Stat(ready); err != nil; _, err = os.Stat(ready) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
+	if code, err := executeUpdate(ctx, updateArgs{Repo: r.repo, Build: true}, pol); code != 1 || err != context.Canceled || r.state(t) != "old old old" {
+		t.Errorf("code %d, err %v, lock %s", code, err, r.state(t))
+	}
+	if _, err := os.Stat(ready + ".asked"); err != nil {
+		t.Error("nix was killed, and leaves what it was building")
+	}
+}
+
 func TestExecuteUpdate_NoTrackedLock(t *testing.T) {
 	r := newRig(t)
 	cmd := exec.Command("git", "rm", "-q", "--cached", "flake.lock")
@@ -392,7 +493,7 @@ func TestExecuteUpdate_NoTrackedLock(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if code, err := r.run(t, updateArgs{}); code != 1 || err == nil || !strings.Contains(err.Error(), "git add flake.lock") {
+	if code, err := r.run(t, updateArgs{}); code != 1 || err == nil || !strings.HasSuffix(err.Error(), " && nix flake lock && git add flake.lock") {
 		t.Errorf("code %d, err %v", code, err)
 	}
 }
@@ -409,14 +510,17 @@ func TestExecuteUpdate_OnlyTheRequestedInputs(t *testing.T) {
 	}
 }
 
+// What nix makes of it is in tests/nix-versions.sh.
 func TestExecuteUpdate_GitHubTokenIsOnlyBorrowedLocally(t *testing.T) {
-	for _, ci := range []bool{true, false} {
+	const own = "access-tokens = gitlab.example=mine"
+	for ci, want := range map[bool]string{true: own, false: own + "\nextra-access-tokens = github.com=gh-token"} {
 		r := newRig(t)
+		t.Setenv("NIX_CONFIG", own)
 		if _, err := r.run(t, updateArgs{CI: ci}); err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Contains(os.Getenv("NIX_CONFIG"), "github.com=gh-token"); got == ci {
-			t.Errorf("ci=%v: NIX_CONFIG = %q", ci, os.Getenv("NIX_CONFIG"))
+		if got := os.Getenv("NIX_CONFIG"); got != want {
+			t.Errorf("ci=%v: NIX_CONFIG = %q, want %q", ci, got, want)
 		}
 	}
 }
@@ -487,19 +591,24 @@ func TestExecuteUpdate_Submodules(t *testing.T) {
 	if !strings.Contains(string(said), "not checked out: the submodule absent\n") {
 		t.Errorf("said:\n%s", said)
 	}
-	if log := slurp(r.log); !strings.Contains(log, "|flake update a --flake .?submodules=1\n") || !strings.Contains(log, "|flake metadata .?submodules=1 ") {
+	if log := slurp(r.log); !strings.Contains(log, "|flake update a --flake .?submodules=1 --log-format raw\n") || !strings.Contains(log, "|flake metadata .?submodules=1 ") {
 		t.Errorf("nix calls:\n%s", log)
 	}
 
 	// Nix needs the absent one: no input is to blame, so none is tried.
 	t.Setenv("STUB_METADATA_RC", "1")
-	if code, err := r.run(t, updateArgs{Inputs: []string{"b"}}); code != 1 || err == nil || !strings.Contains(err.Error(), "(absent) - run: git submodule update --init --recursive") {
+	if code, err := r.run(t, updateArgs{Inputs: []string{"b"}}); code != 1 || err == nil || !strings.Contains(err.Error(), "(absent) - run: cd "+r.repo+" && git submodule update --init --recursive") {
 		t.Errorf("code %d, err %v", code, err)
 	}
 	if strings.Contains(slurp(r.log), "|flake update b") {
 		t.Error("went on without the submodule")
 	}
 	t.Setenv("STUB_METADATA_RC", "0")
+	t.Setenv("STUB_METADATA_KILLED", "1")
+	if _, err := r.run(t, updateArgs{Inputs: []string{"b"}}); err == nil || strings.Contains(err.Error(), "not checked out") {
+		t.Errorf("err = %v, though nix was killed", err)
+	}
+	t.Setenv("STUB_METADATA_KILLED", "")
 
 	r.pol.Update.Checks = []policy.Check{{Name: "writes it", Run: "echo x >mod/m"}}
 	if _, err := r.run(t, updateArgs{Inputs: []string{"b"}}); err == nil || !strings.Contains(err.Error(), "changed the submodule mod") {
@@ -516,7 +625,7 @@ func TestExecuteUpdate_RefusesAToplevelThatIsNotTheCopy(t *testing.T) {
 	for toplevel, ok := range map[string]bool{
 		".#x": true, "#x": true, "./#x": true, ".?submodules=1#x": true, "git+file:.?submodules=1#x": true, "path:.#x": true,
 		"/etc/nixos#x": false, "git+file:///etc/nixos?submodules=1#x": false, "path:/etc/nixos#x": false, "github:me/flake#x": false,
-		"nixpkgs#x": false, "..#x": false, "./hosts#x": false, ".?dir=hosts#x": false, ".?ref=main#x": false, ".?submodules=1&rev=abc#x": false,
+		"nixpkgs#x": false, "..#x": false, "hosts/..#x": false, "/#x": false, "git+file:#x": false, "path:#x": false, "path:?submodules=1#x": false, ".//.#x": true, "./hosts#x": false, ".?dir=hosts#x": false, ".?ref=main#x": false, ".?submodules=1&rev=abc#x": false,
 	} {
 		if got := isHere(toplevel); got != ok {
 			t.Errorf("isHere(%q) = %v", toplevel, got)

@@ -92,6 +92,9 @@ type Compiled struct {
 	Policy
 	ConfigArtifactRE *regexp.Regexp
 	KmodClosureRE    *regexp.Regexp
+	// Regenerate is Commands.WriteBaseline for the header of the baseline, where
+	// it starts from the directory of the flake.
+	Regenerate string
 }
 
 // Defaults apply to any field the JSON left at its zero value.

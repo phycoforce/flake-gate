@@ -37,10 +37,11 @@ func importRig(t *testing.T, downFor int64, has func(string) bool, verbose, show
 cd '` + dir + `'
 case "$1 $*" in
 build*-vvv*) echo x >>verbose; ` + verbose + ` ;;
-build*) [ -e built ] || echo "building '/nix/store/` + toolDrv + `.drv'..." >&2; touch built; [ ! -e broken ] || { echo "error: broken" >&2; exit 1; } ;;
+build*) [ -e built ] || echo "building '/nix/store/` + toolDrv + `.drv'..." >&2; touch built; [ ! -e stop ] || { how=$(cat stop); rm stop; eval "$how"; }; [ ! -e broken ] || { echo "error: broken" >&2; exit 1; } ;;
 derivation*)
 	shift 2; sep=; printf '{"version":4,"derivations":{'
 	for d; do
+		case $d in /*) ;; *) continue ;; esac
 		d=${d##*/} o=${d%.drv}
 		case $d in *some-tool*) o=` + toolDrv + ` ;; esac
 		printf '%s"%s":{"system":"x86_64-linux",` + show + `"outputs":{"out":{"path":"%s"}}}' "$sep" "$d" "$o"; sep=,
@@ -85,6 +86,19 @@ func TestPatience_RemembersWhatNixBuiltToEvaluate(t *testing.T) {
 		_, res := quick(60_000).judge(context.Background(), opts)
 		if res.Verdict != c.want || evaluations() != c.evaluations {
 			t.Errorf("%s: Verdict = %d, want %d; %d more evaluations, want %d: %v", name, res.Verdict, c.want, evaluations(), c.evaluations, res.Stderr)
+		}
+	}
+}
+
+// Nix is killed after it has built the import, and does not mention that again.
+func TestPatience_RemembersWhatAKilledNixBuilt(t *testing.T) {
+	for _, how := range []string{"kill -KILL $$", "echo 'error: interrupted by the user' >&2; exit 1"} {
+		opts, _ := importRig(t, 0, cachetest.Nothing, imports, "")
+		if err := os.WriteFile(filepath.Join(opts.Repo, "stop"), []byte(how), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, res := quick(60_000).judge(context.Background(), opts); res.Verdict != gate.Violation || len(res.Violations) != 1 {
+			t.Errorf("%s: Verdict = %d, want the import to count: %v", how, res.Verdict, res.Stderr)
 		}
 	}
 }

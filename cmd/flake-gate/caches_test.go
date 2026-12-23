@@ -150,6 +150,7 @@ echo "$*" >>'` + dir + `/log'
 case "$1 $2" in
 "config show") echo '{"substituters":{"value":["https://public.example","s3://mine","s3://own"]}}' ;;
 "eval "*) echo '{"extra-substituters":["s3://flake"]}' ;;
+"store info") echo '{}' ;;
 *) exit 1 ;;
 esac
 `
@@ -166,7 +167,7 @@ esac
 		}
 		os.Remove(filepath.Join(dir, "log"))
 		executeGate(context.Background(), executeOptions{Repo: dir, Policy: pol, WriteBaseline: true})
-		if log := slurp(filepath.Join(dir, "log")); !strings.Contains(log, "--option substituters "+want+" --log-format") {
+		if log := slurp(filepath.Join(dir, "log")); !strings.Contains(log, "--option substituters "+want+" --option eval-cache") {
 			t.Errorf("accept %v: want %q in\n%s", accept, want, log)
 		}
 	}

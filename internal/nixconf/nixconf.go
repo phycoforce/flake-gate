@@ -26,6 +26,8 @@ type Sources struct {
 	NoSigCheck string
 	// Untrusted: the daemon does not let this user add caches or keys.
 	Untrusted bool
+	// NoTrust says why that is not known, "" if it is.
+	NoTrust string
 }
 
 // Config is what nix goes by.
