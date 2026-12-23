@@ -7,9 +7,9 @@
   writeText,
 }:
 let
-  flake-gate = buildGoModule {
+  flake-gate = buildGoModule (finalAttrs: {
     pname = "flake-gate";
-    version = "0.7.0";
+    version = "0.8.0";
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [
@@ -20,6 +20,7 @@ let
       ];
     };
     vendorHash = null; # standard library only
+    ldflags = [ "-X main.version=${finalAttrs.version}" ]; # for the commands in hints
     nativeBuildInputs = [ makeWrapper ];
     nativeCheckInputs = [ git ];
     # nix comes from PATH on purpose: it has to match the host's daemon.
@@ -34,7 +35,7 @@ let
       mainProgram = "flake-gate";
       platforms = lib.platforms.linux;
     };
-  };
+  });
 
   # The same program with its policy built in, so it runs without --policy.
   withPolicy =

@@ -4,6 +4,8 @@
 package nixconf
 
 import (
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -92,6 +94,23 @@ func Without(subs, others []string) []string {
 	}
 	return out
 }
+
+// Shown is a substituter as it may be printed: without a password.
+func Shown(sub string) string {
+	if u, err := url.Parse(sub); err == nil {
+		if u.User == nil {
+			return sub
+		}
+		return u.Redacted()
+	}
+	scheme, rest, _ := strings.Cut(sub, "://")
+	return scheme + "://" + rest[strings.LastIndexByte(rest, '@')+1:]
+}
+
+var password = regexp.MustCompile(`(://[^\s'"/@:]*):[^\s'"/@]*@`)
+
+// WithoutPasswords does the same for every address in a text.
+func WithoutPasswords(text string) string { return password.ReplaceAllString(text, "$1:xxxxx@") }
 
 // SameCache compares two substituters without their options.
 func SameCache(a, b string) bool {

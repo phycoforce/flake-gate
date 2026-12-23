@@ -5,6 +5,7 @@ package policy
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -69,7 +70,7 @@ type Policy struct {
 	ConfigArtifactRegex string       `json:"configArtifactRegex"`
 	KmodClosureRegex    string       `json:"kmodClosureRegex"`
 	Block               []BlockEntry `json:"block"`
-	Commands            Commands     `json:"commands"`
+	Commands            Commands     `json:"commands"` // see WithCommands
 	Update              Update       `json:"update"`
 }
 
@@ -127,15 +128,6 @@ func (p Policy) defaulted() Policy {
 	if p.Update.CommitSubject == "" {
 		p.Update.CommitSubject = "chore(lock): update flake inputs"
 	}
-	if p.Commands.CheckTip == "" {
-		p.Commands.CheckTip = "flake-gate check --policy <file> -- --override-input nixpkgs github:NixOS/nixpkgs/<rev>"
-	}
-	if p.Commands.WriteBaseline == "" {
-		p.Commands.WriteBaseline = "flake-gate check --policy <file> --write-baseline --cold"
-	}
-	if p.Commands.HydraCheck == "" {
-		p.Commands.HydraCheck = "nix run nixpkgs#hydra-check --"
-	}
 	return p
 }
 
@@ -182,6 +174,17 @@ func (p Policy) Compile() (Compiled, error) {
 	if err != nil {
 		return Compiled{}, fmt.Errorf("policy: kmodClosureRegex: %w", err)
 	}
+	for i, s := range p.Substituters {
+		if noScheme(s) {
+			return Compiled{}, fmt.Errorf("policy: substituters[%d]: write %q with https:// in front", i, withoutLogin(s))
+		}
+	}
+	if noScheme(p.OwnCache) {
+		return Compiled{}, fmt.Errorf("policy: ownCache: write %q with https:// in front", withoutLogin(p.OwnCache))
+	}
+	if !strings.Contains(p.Hydra.URL, "://") {
+		return Compiled{}, fmt.Errorf("policy: hydra.url: write %q with https:// in front", p.Hydra.URL)
+	}
 	for i, c := range p.Update.Checks {
 		if c.Name == "" || c.Run == "" {
 			return Compiled{}, fmt.Errorf("policy: update.checks[%d] needs a name and a run command", i)
@@ -193,6 +196,30 @@ func (p Policy) Compile() (Compiled, error) {
 		}
 	}
 	return Compiled{Policy: p, ConfigArtifactRE: car, KmodClosureRE: kmod}, nil
+}
+
+// noScheme: nix also takes a directory as a cache.
+func noScheme(cache string) bool {
+	return cache != "" && !strings.HasPrefix(cache, "/") && !strings.Contains(cache, "://")
+}
+
+func withoutLogin(address string) string { return address[strings.LastIndexByte(address, '@')+1:] }
+
+// WithCommands fills in the commands the policy leaves out, so that they can be
+// pasted. check runs flake-gate check with this policy, branch is what nixpkgs
+// follows if that is known.
+func (c Compiled) WithCommands(check, branch string) Compiled {
+	if release, ok := strings.CutPrefix(c.Hydra.Jobset, "nixos/release-"); ok && branch == "" {
+		branch = "github:NixOS/nixpkgs/nixos-" + release
+	}
+	hydraCheck := "nix run nixpkgs#hydra-check --"
+	if c.Hydra.Jobset != "nixos/unstable" {
+		hydraCheck += " --channel " + c.Hydra.Jobset
+	}
+	c.Commands.CheckTip = cmp.Or(c.Commands.CheckTip, check+" -- --override-input nixpkgs "+cmp.Or(branch, "github:NixOS/nixpkgs/<branch>"))
+	c.Commands.WriteBaseline = cmp.Or(c.Commands.WriteBaseline, check+" --write-baseline --cold")
+	c.Commands.HydraCheck = cmp.Or(c.Commands.HydraCheck, hydraCheck)
+	return c
 }
 
 // EnvOverrides is every env knob the gate reads, mapped to the Policy
@@ -228,6 +255,9 @@ func ApplyEnv(c Compiled, getenv func(string) string) (Compiled, error) {
 		c.MaxI686 = &n
 	}
 	if v := getenv("FLAKE_GATE_HYDRA"); v != "" {
+		if !strings.Contains(v, "://") {
+			return c, fmt.Errorf("FLAKE_GATE_HYDRA: write %q with https:// in front", v)
+		}
 		c.Hydra.URL = v
 	}
 	if v := getenv("FLAKE_GATE_HYDRA_JOBSET"); v != "" {

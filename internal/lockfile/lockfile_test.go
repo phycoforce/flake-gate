@@ -122,3 +122,25 @@ func TestDiff(t *testing.T) {
 		t.Fatalf("got %q, %v for identical locks", same, err)
 	}
 }
+
+func TestRootNixpkgsBranch(t *testing.T) {
+	for original, want := range map[string]string{
+		`{"type":"github","owner":"NixOS","repo":"nixpkgs","ref":"nixos-26.11"}`: "github:NixOS/nixpkgs/nixos-26.11",
+		`{"type":"github","owner":"me","repo":"nixpkgs","ref":"mine"}`:           "github:me/nixpkgs/mine",
+		`{"type":"github","owner":"NixOS","repo":"nixpkgs"}`:                     "",
+		`{"type":"tarball","url":"https://channels.nixos.org/x"}`:                "",
+	} {
+		file := filepath.Join(t.TempDir(), "flake.lock")
+		// The node called nixpkgs is another input's own.
+		text := `{"nodes":{"root":{"inputs":{"nixpkgs":"nixpkgs_2"}},"nixpkgs":{"original":{"type":"github","owner":"no","repo":"no","ref":"no"}},"nixpkgs_2":{"original":` + original + `}}}`
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := RootNixpkgsBranch(file); got != want {
+			t.Errorf("%s: got %q, want %q", original, got, want)
+		}
+	}
+	if got := RootNixpkgsBranch(filepath.Join(t.TempDir(), "none")); got != "" {
+		t.Errorf("no lock: got %q", got)
+	}
+}

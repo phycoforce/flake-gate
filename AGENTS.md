@@ -11,36 +11,81 @@ the standard library only.
 People run it with write access to their repositories. A wrong pass is the
 worst bug it can have, a false alarm the second worst.
 
+## How a check works
+
+1. Ask Nix for its plan with `nix build --dry-run`, and read which packages it
+   would build or fetch. Packages it built just to evaluate count as builds.
+2. Sort the builds. Downloads of sources, `preferLocalBuild`, wrappers and
+   per-machine files cost nothing and never count.
+3. Ask every cache in the policy whether it has the rest, and whether Nix uses
+   that cache and trusts its key.
+4. What no cache has is a violation, unless the baseline lists it. Hydra is
+   asked why it is missing.
+
+`update` does this for all inputs together. If that fails, it tries them one at
+a time, then in combinations. After a pass it runs the repository's own checks.
+
 ## Layout
 
 - `cmd/flake-gate`: the commands, and the I/O around the gate
-- `internal/gate`: the decision, from nix output that was already captured
+  - `evalbuilds.go`: packages Nix built while evaluating, kept for a whole run
+  - `hints.go`: the commands that messages suggest
+  - `wait.go`: `--wait`, for outages
+- `internal/gate`: the decision, from nix output that was already captured.
+  `logins.go` works out who lacks the password of a cache.
+- `internal/nixexec`: the only place that runs `nix`
 - `internal/nixplan`, `classify`, `probe`: read the plan, sort the
   derivations, ask the caches
+- `internal/nixconf`: which caches and keys Nix really goes by
+- `internal/policy`, `baseline`, `lockfile`: the files a user has
 - `internal/hydra`: explains why something is missing. It never changes a
   verdict.
 - `internal/update`: which inputs to keep or hold
 - `internal/workspace`: the scratch copy, and writing back all or nothing
+- `internal/cachetest`: a binary cache for tests
 - `nix/`: the package and the flake-parts module
+- `tests/`: the flake-parts module, and real runs under every Nix and Lix
 
 ## Commands
 
 - `nix develop`, then `go vet ./... && go test -timeout 60s ./...`
-- `nix flake check`: package, module and lint, as in CI
-- `nix build && tests/nix-versions.sh result/bin/flake-gate`: a real check
-  under every supported Nix and Lix version
+- `nix flake check`: package, module and lint, as in CI. Nix only sees new
+  files after `git add -N`.
+- `nix build && tests/nix-versions.sh result/bin/flake-gate`: a real check and
+  a real update under every supported Nix and Lix version
 
 ## Rules
 
 - The exit codes are a contract: 0 pass, 1 violation, 2 cannot judge.
 - Never save a lock unless exactly what is written back was judged.
-- New behaviour needs a test that fails without it. Try it with real Nix too.
+- New behaviour needs a test that fails without it: take the change out once
+  and see. Try it with real Nix too.
 - No answer from a cache or from Hydra is not a "no".
-- Messages are short and plain, and say what to do next.
+- Output that is not recognized is "cannot judge", never a guess.
+- A password only goes to the host it is for, and never into a message.
+- Messages are short and plain, and say what to do next. A suggested command
+  has to work when pasted.
 - Comments are one line and say why, not what.
 - PR titles follow Conventional Commits. PRs are squash-merged.
 
+## What Nix does that is easy to miss
+
+Most wrong passes so far came from one of these.
+
+- A flake can import a file from a package. Nix builds that package while it
+  evaluates, says so once, and never lists it in the plan. An evaluation from
+  its cache says nothing at all, so that cache is switched off.
+- Nix looks at output paths. The same package can have another `.drv`.
+- A dry run does not check signatures. Nix compiles what a cache signed with a
+  key it does not trust.
+- A daemon that does not trust the user ignores their caches and passwords.
+  `--cold` does not go through the daemon, but a switch does.
+- Wording and formats differ between versions, and between Nix and Lix.
+
 ## Releases
 
-The version is in `nix/package.nix` and in every `vX.Y.Z` in `README.md`.
-Releases are immutable, so check both before you tag.
+The version is in `nix/package.nix` and in every `vX.Y.Z` in `README.md`,
+except the one under Origin. Releases are immutable, so check both before you
+tag. The notes say what may change for users.
+[den-nix](https://github.com/phycoforce/den-nix) pins a release and is the first
+real user of each one.

@@ -43,7 +43,8 @@ func HoldReason(res gate.Result, pol policy.Policy) string {
 			if len(names) == 0 {
 				continue
 			}
-			p := join(policy.SortedPnames(names))
+			names = policy.SortedPnames(names)
+			p := join(names)
 			switch {
 			case kind == "blocked" && class == hydra.FailedUpstream:
 				p = "blocked, failed upstream on Hydra: " + p + " - self-heals once " + channel + " ships a fix"
@@ -58,7 +59,7 @@ func HoldReason(res gate.Result, pol policy.Policy) string {
 			case class == hydra.NoJob:
 				p = "not in the baseline: " + p + " - no Hydra job found; look it up, and re-baseline if nothing builds it and it is cheap"
 			default:
-				p = "unserved: " + p + " - Hydra inconclusive, run " + pol.Commands.HydraCheck + " before re-baselining"
+				p = "unserved: " + p + " - Hydra inconclusive, run " + pol.Commands.HydraCheck + " " + names[0] + " before re-baselining"
 			}
 			reasons = append(reasons, p)
 		}

@@ -35,7 +35,7 @@ func TestHoldReason(t *testing.T) {
 		{gate.Result{
 			I686OverCap: true,
 			Violations: []gate.ViolationRow{
-				row("i", "new", "inconclusive"), row("n", "new", "no-hydra-job"), row("p", "new", "hydra-pending"),
+				row("i", "new", "inconclusive"), row("j", "new", "inconclusive"), row("k", "new", "inconclusive"), row("l", "new", "inconclusive"), row("n", "new", "no-hydra-job"), row("p", "new", "hydra-pending"),
 				row("z", "new", "failed-upstream"), row("a", "new", "failed-upstream"), row("a", "new", "failed-upstream"),
 				row("bi", "blocked", "inconclusive"), row("bn", "blocked", "no-hydra-job"), row("bp", "blocked", "hydra-pending"), row("bf", "blocked", "failed-upstream"),
 			},
@@ -47,7 +47,7 @@ func TestHoldReason(t *testing.T) {
 			"failed upstream on Hydra: a z - self-heals once nixos-unstable ships a fix, never re-baseline",
 			"Hydra pending: p - self-heals once Hydra finishes, never re-baseline",
 			"not in the baseline: n - no Hydra job found; look it up, and re-baseline if nothing builds it and it is cheap",
-			"unserved: i - Hydra inconclusive, run task hydra-check before re-baselining",
+			"unserved: i j k l - Hydra inconclusive, run task hydra-check i before re-baselining",
 			"i686 over cap",
 		}, "; ")},
 	}

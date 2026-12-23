@@ -23,6 +23,7 @@ import (
 
 	"github.com/phycoforce/flake-gate/internal/gate"
 	"github.com/phycoforce/flake-gate/internal/lockfile"
+	"github.com/phycoforce/flake-gate/internal/nixconf"
 	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/policy"
 	"github.com/phycoforce/flake-gate/internal/probe"
@@ -82,7 +83,7 @@ func runUpdate(args []string) int {
 		fmt.Fprintln(os.Stderr, "flake-gate:", err)
 		return 1
 	}
-	pol, err := loadPolicy(a.PolicyPath)
+	pol, err := loadPolicy(a.PolicyPath, a.Repo)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "flake-gate:", err)
 		return 1
@@ -137,7 +138,7 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 		return 1, err
 	}
 	defer scratch.Close()
-	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait), probe: probe.Client{RetryPause: retryPause}, built: evalBuilds{}}
+	c := &candidate{Scratch: scratch, pol: pol, ci: a.CI, patience: newPatience(a.Wait), probe: newProbe(ctx, scratch.Dir, nil), built: evalBuilds{}}
 	pins, err := c.Pins()
 	if errors.Is(err, fs.ErrNotExist) {
 		return 1, errors.New("flake.lock is missing or not tracked by git - run: nix flake lock && git add flake.lock")
@@ -299,7 +300,7 @@ type candidate struct {
 	pol      policy.Compiled
 	ci       bool
 	patience *patience
-	probe    probe.Client
+	probe    *probe.Client
 	built    evalBuilds
 }
 
@@ -422,7 +423,7 @@ func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, 
 
 // gate runs flake-gate check on the candidate.
 func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
-	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol, Probe: &c.probe, Built: c.built, CI: c.ci})
+	_, res := c.patience.judge(ctx, executeOptions{Repo: c.Dir, Policy: c.pol, Probe: c.probe, Built: c.built, CI: c.ci})
 	j := update.Judgement{Verdict: res.Verdict}
 	if res.Refused != "" && label != update.CurrentLock {
 		// The other inputs may not need that cache.
@@ -433,7 +434,7 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
 		for _, h := range res.Health {
 			if !h.Up {
-				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", h.Sub, h.Code))
+				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", nixconf.Shown(h.Sub), h.Code))
 			}
 		}
 	case gate.Violation:

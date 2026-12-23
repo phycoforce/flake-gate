@@ -27,13 +27,20 @@ func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Re
 	if opts.Built == nil {
 		opts.Built = evalBuilds{}
 	}
-	for {
+	if opts.Probe == nil {
+		opts.Probe = newProbe(ctx, opts.Repo, opts.ExtraArgs)
+	}
+	for first := true; ; first = false {
+		start := time.Now()
 		code, res := executeGate(ctx, opts)
+		if !first { // a slow cache makes looking again slow, and that is waiting too
+			p.left = max(0, p.left-time.Since(start))
+		}
 		if res.Verdict != gate.CannotJudge || res.Permanent || p.left < p.pause {
 			return code, res
 		}
 		fmt.Fprintf(os.Stderr, "?? flake-gate: %s - waiting up to %s for that to pass\n", res.Reason, p.left)
-		if !p.waitOut(ctx, res.Health) {
+		if !p.waitOut(ctx, opts.Probe, res.Health) {
 			return code, res
 		}
 	}
@@ -41,7 +48,7 @@ func (p *patience) judge(ctx context.Context, opts executeOptions) (int, gate.Re
 
 // waitOut pauses at least once, then until every cache answers. false when
 // patience or the context ends first.
-func (p *patience) waitOut(ctx context.Context, health []probe.Health) bool {
+func (p *patience) waitOut(ctx context.Context, client *probe.Client, health []probe.Health) bool {
 	var subs []string
 	for _, h := range health {
 		subs = append(subs, h.Sub)
@@ -54,8 +61,8 @@ func (p *patience) waitOut(ctx context.Context, health []probe.Health) bool {
 		case <-time.After(p.pause):
 		}
 		allUp := true
-		for _, h := range (&probe.Client{}).CheckHealth(ctx, subs) {
-			allUp = allUp && h.Up
+		for _, h := range client.CheckHealth(ctx, subs) {
+			allUp = allUp && (h.Up || h.Fix != "") // waiting does not fix that
 		}
 		if allUp {
 			return ctx.Err() == nil

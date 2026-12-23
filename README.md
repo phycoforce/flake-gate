@@ -38,15 +38,17 @@ Save this as `flake-gate.json` in your flake, with your host's name and any othe
 Then check the lock you have now:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.7.0 -- check --policy flake-gate.json --cold
+$ nix run github:phycoforce/flake-gate/v0.8.0 -- check --policy flake-gate.json --cold
 ```
+
+The first run downloads Go and builds flake-gate from source, because no cache has it. That is about 300 MB and takes a minute or two.
 
 `--cold` plans against an empty store. Without it, a system you have already built has nothing left to judge.
 
 The first run usually lists a few packages that no cache ever has, such as unfree ones. If you are fine with building those yourself, record them as your baseline:
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.7.0 -- check --policy flake-gate.json --cold --write-baseline
+$ nix run github:phycoforce/flake-gate/v0.8.0 -- check --policy flake-gate.json --cold --write-baseline
 ```
 
 This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then on, so read it before you commit it. Packages that Hydra failed to build, or has not finished, are left out, because waiting fixes those.
@@ -54,7 +56,7 @@ This writes `flake-gate-baseline.txt`. Everything in it is tolerated from then o
 ## Update inputs
 
 ```console
-$ nix run github:phycoforce/flake-gate/v0.7.0 -- update --policy flake-gate.json
+$ nix run github:phycoforce/flake-gate/v0.8.0 -- update --policy flake-gate.json
 ```
 
 Get `check` to pass on your current lock first. As long as it fails, every input is held for the same reason.
@@ -86,7 +88,7 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - id: update
-        run: nix run github:phycoforce/flake-gate/v0.7.0 -- update --ci --policy flake-gate.json
+        run: nix run github:phycoforce/flake-gate/v0.8.0 -- update --ci --policy flake-gate.json
       - if: steps.update.outputs.changed == 'true'
         run: |
           git config user.name 'github-actions[bot]'
@@ -107,7 +109,7 @@ A cache that does not answer only matters if something is missing that it might 
 ```nix
 # flake.nix
 inputs.flake-gate = {
-  url = "github:phycoforce/flake-gate/v0.7.0";
+  url = "github:phycoforce/flake-gate/v0.8.0";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -139,7 +141,7 @@ inputs.flake-gate = {
 
 The policy is then built in: `nix run .#flake-gate -- update`.
 
-Without flake-parts, `inputs.flake-gate.packages.${system}.default.withPolicy { toplevel = "..."; }` gives you the same package.
+Without flake-parts, `inputs.flake-gate.packages.${system}.default.withPolicy { toplevel = "..."; }` gives you the same package. Call it `flake-gate` in your flake's `packages`, because the commands in messages use that name.
 
 ## Policy
 
@@ -148,7 +150,7 @@ Only `toplevel` is required. An unknown setting is an error.
 | Setting | Default | |
 | --- | --- | --- |
 | `toplevel` | | What a switch would build |
-| `substituters` | `["https://cache.nixos.org"]` | Caches to probe, in order. List the ones your machine uses: naming a cache here does not make Nix use it. |
+| `substituters` | `["https://cache.nixos.org"]` | Caches to probe, in order. List the ones your machine uses: naming a cache here does not make Nix use it. Passwords come from Nix's `netrc-file`. |
 | `acceptFlakeConfig` | `false` | Trust the flake's own `nixConfig`. Turn it on if your extra caches are only named there. |
 | `baseline` | `flake-gate-baseline.txt` | Packages that are expected to build locally |
 | `block` | none | Packages that must never build locally, baseline or not: a name `prefix`, with a version if you like (`electron-38`), and optionally a `hint` on where it should come from |

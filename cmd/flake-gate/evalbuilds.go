@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/phycoforce/flake-gate/internal/classify"
+	"github.com/phycoforce/flake-gate/internal/nixconf"
 	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/nixplan"
 	"github.com/phycoforce/flake-gate/internal/probe"
@@ -75,7 +76,7 @@ func (b evalBuilds) needed(ctx context.Context, opts nixexec.DryRunOptions, plan
 	if rc != 0 {
 		last := fmt.Sprintf("exit status %d", rc)
 		if lines := errorLine.FindAllString(said, -1); len(lines) > 0 {
-			last = strings.TrimSpace(lines[len(lines)-1])
+			last = nixconf.WithoutPasswords(strings.TrimSpace(lines[len(lines)-1]))
 		}
 		return nil, errors.New(last)
 	}

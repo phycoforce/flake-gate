@@ -20,6 +20,12 @@ type node struct {
 		Rev          string `json:"rev"`
 		NarHash      string `json:"narHash"`
 	} `json:"locked"`
+	Original struct {
+		Type  string `json:"type"`
+		Owner string `json:"owner"`
+		Repo  string `json:"repo"`
+		Ref   string `json:"ref"`
+	} `json:"original"`
 }
 
 // pin identifies what a node is locked to.
@@ -183,4 +189,18 @@ func RootNixpkgsRev12(lockPath string) (string, error) {
 		rev = rev[:12]
 	}
 	return rev, nil
+}
+
+// RootNixpkgsBranch is the branch the root nixpkgs input follows, as a flake
+// reference, or "" if it does not name one on GitHub.
+func RootNixpkgsBranch(lockPath string) string {
+	l, err := load(lockPath)
+	if err != nil {
+		return ""
+	}
+	n, err := rootNixpkgs(l)
+	if o := n.Original; err == nil && o.Type == "github" && o.Ref != "" {
+		return "github:" + o.Owner + "/" + o.Repo + "/" + o.Ref
+	}
+	return ""
 }

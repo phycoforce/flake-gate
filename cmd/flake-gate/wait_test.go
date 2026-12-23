@@ -81,7 +81,7 @@ func TestPatience(t *testing.T) {
 		plans   int // 0: more than one
 	}{
 		"no outage":                    {0, "4", 50, gate.Pass, 1},
-		"an outage that passes":        {6, "4", 50, gate.Pass, 0},
+		"an outage that passes":        {6, "4", 30_000, gate.Pass, 0},
 		"without patience":             {6, "4", 0, gate.CannotJudge, 1},
 		"an outage that lasts":         {forever, "4", 20, gate.CannotJudge, 1},
 		"nothing that waiting can fix": {0, "99", 50, gate.CannotJudge, 1},
@@ -95,7 +95,7 @@ func TestPatience(t *testing.T) {
 		if n := o.calls(); c.plans == 1 && n != 1 || c.plans == 0 && n < 2 {
 			t.Errorf("%s: nix planned %d times", name, n)
 		}
-		if name == "an outage that lasts" && p.left != 0 {
+		if name == "an outage that lasts" && p.left >= p.pause {
 			t.Errorf("%s: %v of the patience left", name, p.left)
 		}
 	}
@@ -119,5 +119,46 @@ func TestNewPatience(t *testing.T) {
 		if p := newPatience(total); p.pause != pause || p.left != total {
 			t.Errorf("%v: %+v, want a pause of %v", total, p, pause)
 		}
+	}
+}
+
+// A cache that wants a password stays that way, so only the other one counts.
+func TestPatience_DoesNotWaitForAPassword(t *testing.T) {
+	o := newOutage(t, 6, "4")
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer private.Close()
+	o.opts.Policy.Substituters = append(o.opts.Policy.Substituters, private.URL)
+	p := quick(60_000)
+	if _, res := p.judge(context.Background(), o.opts); res.Verdict != gate.Pass || p.left < 59*time.Second {
+		t.Errorf("Verdict = %d with %v left: %v", res.Verdict, p.left, res.Stderr)
+	}
+}
+
+// The cache is up at once, and slow to say that it does not know.
+func TestPatience_LookingAgainIsWaitingToo(t *testing.T) {
+	const drv = "00000000000000000000000000000000-some-pkg-1.0"
+	dir := t.TempDir()
+	stub := "#!/bin/sh\ncase $1 in build) sleep 0.1; printf 'this derivation will be built:\n  /nix/store/" + drv + ".drv\n' >&2 ;; derivation) echo '{\"version\":4,\"derivations\":{\"" + drv + ".drv\":{\"system\":\"x86_64-linux\",\"outputs\":{\"out\":{\"path\":\"" + drv + "\"}}}}}' ;; *) exit 1 ;; esac\necho x >>'" + dir + "/log'\n"
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".narinfo") {
+			w.WriteHeader(503)
+			return
+		}
+		cachetest.Answer(w, r, cachetest.Nothing)
+	}))
+	defer cache.Close()
+	pol, err := policy.Policy{Toplevel: ".#x", Substituters: []string{cache.URL}, Hydra: policy.HydraConfig{URL: "http://127.0.0.1:1"}}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, res := quick(300).judge(context.Background(), executeOptions{Repo: dir, Policy: pol}); res.Verdict != gate.CannotJudge {
+		t.Errorf("Verdict = %d: %v", res.Verdict, res.Stderr)
+	}
+	if n := strings.Count(slurp(filepath.Join(dir, "log")), "x") / 2; n > 5 { // build and derivation show
+		t.Errorf("looked %d times in 0.3 s of waiting, at 0.1 s each", n)
 	}
 }

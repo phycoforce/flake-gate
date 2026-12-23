@@ -141,7 +141,11 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 	var info struct {
 		Trusted any `json:"trusted"` // true, 1, or null for unknown
 	}
-	if nixJSON(ctx, dir, nil, &info, "store", "info", "--json") == nil && (info.Trusted == false || info.Trusted == 0.0) {
+	err := nixJSON(ctx, dir, nil, &info, "store", "info", "--json")
+	if err != nil { // Lix still calls it ping
+		err = nixJSON(ctx, dir, nil, &info, "store", "ping", "--json")
+	}
+	if err == nil && (info.Trusted == false || info.Trusted == 0.0) {
 		s.Untrusted = true
 		raw = nil
 		if err := nixJSON(ctx, dir, []string{"NIX_USER_CONF_FILES=/dev/null", "NIX_CONFIG="}, &raw, show...); err != nil {
@@ -169,7 +173,7 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 	}
 	// Imported, not evaluated as a flake, which would fetch its inputs.
 	var conf map[string]any
-	err := nixJSON(ctx, flake, nil, &conf, "eval", "--json", "--option", "pure-eval", "false", "--option", "restrict-eval", "false", "--file", "flake.nix", "nixConfig")
+	err = nixJSON(ctx, flake, nil, &conf, "eval", "--json", "--option", "pure-eval", "false", "--option", "restrict-eval", "false", "--file", "flake.nix", "nixConfig")
 	var failed *exec.ExitError
 	switch {
 	case err == nil:
@@ -187,6 +191,17 @@ func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []strin
 	return s, true
 }
 
+// NetrcFile is where nix looks for passwords, "" if it does not say.
+func NetrcFile(ctx context.Context, dir string, args []string) string {
+	cmd := exec.CommandContext(ctx, "nix", append([]string{"config", "show", "netrc-file"}, settingsIn(args)...)...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // settingsIn picks what changes caches or signatures from nix build arguments.
 // The others may mean nothing to nix config.
 func settingsIn(args []string) []string {
@@ -197,7 +212,7 @@ func settingsIn(args []string) []string {
 		case args[i] == "--option" && i+2 < len(args):
 			out = append(out, args[i:i+3]...)
 			i += 2
-		case slices.Contains([]string{"substituters", "trusted-substituters", "trusted-public-keys", "secret-key-files"}, name) && i+1 < len(args):
+		case slices.Contains([]string{"substituters", "trusted-substituters", "trusted-public-keys", "secret-key-files", "netrc-file"}, name) && i+1 < len(args):
 			out = append(out, args[i:i+2]...)
 			i++
 		case args[i] == "--no-require-sigs" || args[i] == "--require-sigs":
