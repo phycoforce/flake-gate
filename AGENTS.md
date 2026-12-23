@@ -87,6 +87,9 @@ Most wrong passes so far came from one of these.
 - Ctrl-C reaches Nix too. It then exits 1, as it does for a broken flake.
 - When memory runs out, the kernel often kills a build and not Nix. If the flake
   imports from that package, Nix calls it a failed evaluation.
+- To build in the store of `--cold`, Nix needs user namespaces. Without them it
+  refuses, or drops the sandbox and builds into the real `/nix/store`, which
+  fails like a broken package. So `sandbox-fallback` is switched off there.
 - Wording and formats differ between versions, and between Nix and Lix.
   `FORCE_COLOR` and a setting in `nix.conf` can change them too.
 

@@ -448,6 +448,10 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 		// The other inputs may not need that cache.
 		return update.Judgement{Verdict: gate.Violation, Reason: "signed with a key nix does not trust: " + res.Refused + " - see the run log"}
 	}
+	if res.CannotBuild && label != update.CurrentLock {
+		// The other inputs may not need a build to evaluate.
+		return update.Judgement{Verdict: gate.Violation, Reason: "nix has to build what it imports from, but is not allowed the namespaces it needs - see the run log"}
+	}
 	if res.Killed != "" && label != update.CurrentLock {
 		// The other inputs may not need that package.
 		return update.Judgement{Verdict: gate.Violation, Reason: "the build of " + res.Killed + " was killed, and nix needs it to evaluate - maybe for lack of memory; tried again next time", ByAccident: true}
@@ -456,7 +460,7 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 	case gate.CannotJudge:
 		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
 		// Whichever of its calls that was.
-		j.Killed = res.Killed != "" || strings.Contains(res.Reason, nixexec.ErrStopped.Error())
+		j.Killed = res.Killed != "" || res.CannotBuild || strings.Contains(res.Reason, nixexec.ErrStopped.Error())
 		for _, h := range res.Health {
 			if !h.Up {
 				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", nixconf.Shown(h.Sub), h.Code))

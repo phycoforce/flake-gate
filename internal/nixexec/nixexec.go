@@ -33,6 +33,7 @@ import (
 // --option narinfo-cache-negative-ttl <seconds this has been running>
 // [--store X] [--option accept-flake-config false
 // --option substituters "<space-joined>"] [extra args]
+// [--option sandbox-fallback false, with --store]
 // --option eval-cache false --log-format raw, stdin=/dev/null.
 type DryRunOptions struct {
 	Dir      string
@@ -217,9 +218,14 @@ func dryRunArgs(opts DryRunOptions) []string {
 		args = append(args, "--option", "accept-flake-config", "false",
 			"--option", "substituters", strings.Join(opts.SubstitutersOverride, " "))
 	}
+	args = append(args, opts.ExtraArgs...)
+	if opts.Store != "" {
+		// Without a sandbox, a build would write to the real /nix/store, and fail.
+		args = append(args, "--option", "sandbox-fallback", "false")
+	}
 	// Last, so that nothing wins over it: a cached evaluation hides what it once
 	// built.
-	return append(append(args, opts.ExtraArgs...), "--option", "eval-cache", "false")
+	return append(args, "--option", "eval-cache", "false")
 }
 
 // saying adds what nix said last to its exit code.

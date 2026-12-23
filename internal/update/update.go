@@ -44,7 +44,7 @@ type Judgement struct {
 	ByAccident bool
 	// The rest is only set on CannotJudge.
 	Permanent bool     // no re-run will clear it
-	Killed    bool     // nix or a build was killed, which is no outage
+	Killed    bool     // nix or a build was killed, or may not run here, which is no outage
 	Down      []string // unreachable substituters
 	Log       []string // the gate's own explanation
 }

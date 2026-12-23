@@ -211,6 +211,36 @@ func TestRun_AKilledBuildIsCannotJudge(t *testing.T) {
 	}
 }
 
+// The machine is to blame, and no re-run changes that, unless a cache is down that
+// may have the package. A baseline would miss what is built already without --cold.
+func TestRun_NoNamespacesIsCannotJudge(t *testing.T) {
+	const said = "error: this system does not support the kernel namespaces that are required for sandboxing\n"
+	const allow = "allow user namespaces where nix builds. On Ubuntu: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+	const missed = "warning: unable to download 'https://dead.example/nix-cache-info': HTTP error 503\n"
+	up, down := allUpServer(t, 200).URL, downServer(t).URL
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer private.Close()
+	for name, c := range map[string]struct {
+		before              string
+		cold, writeBaseline bool
+		caches              []string
+		advice              string
+		permanent           bool
+	}{
+		"cold":                        {"", true, false, []string{up}, "run this without --cold, or " + allow, true},
+		"a cold baseline":             {"", true, true, []string{up}, allow, true},
+		"not cold":                    {"", false, false, []string{up}, "allow namespaces where nix builds, or set sandbox-fallback = true in the nix.conf there.", true},
+		"a cache is down":             {"", true, false, []string{up, down}, "run this without --cold, or re-run once every cache answers. To see for yourself: curl -I " + down + "/nix-cache-info", false},
+		"nix missed a cache":          {missed, true, false, []string{up}, "run this without --cold, or re-run it.", false},
+		"a cache asks for a password": {"", true, false, []string{private.URL}, "run this without --cold, or " + allow, true},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: c.before + said, NixRC: 1, Cold: c.cold, WriteBaseline: c.writeBaseline, Policy: testPolicy(t, c.caches, 2000, 25)})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent != c.permanent || res.CannotBuild != c.permanent || res.Eval != nil || res.Summary != "" || !strings.HasPrefix(strings.Join(res.Stderr, "\n"), c.before+said) || last != "   nothing was judged; "+c.advice {
+			t.Errorf("%s: got %+v", name, res)
+		}
+	}
+}
+
 func TestRun_GenericEvalFailureIsViolation(t *testing.T) {
 	plan := "error: attribute 'doesNotExist' missing\n"
 	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 1, Policy: testPolicy(t, nil, 2000, 25)})

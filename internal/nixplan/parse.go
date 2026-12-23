@@ -62,6 +62,9 @@ var (
 	reRateLimited   = regexp.MustCompile(`API rate limit exceeded`)
 	// Not in the log of a builder, whose lines start with a ">".
 	reBuilderEnded = regexp.MustCompile(`^\s*(?:(?:● )?error: build(?:er for| of) .*|Reason: builder )\bfailed (due to signal [0-9]+|with exit code [0-9]+)`)
+	// A machine that restricts namespaces, maybe one that builds for this one. Nix and Lix
+	// each say it in several ways.
+	reNoNamespaces = regexp.MustCompile(`^\s*(?:● )?error: (?:build of '[^']*' on '[^']*' failed: error: )?(?:(?:Sandboxing is enabled due to [^,]*, but )?this system does not support the kernel namespaces|cannot perform a sandboxed build because user namespaces are not )`)
 )
 
 // killed are the ends of a builder that come from outside: SIGKILL or SIGTERM, or
@@ -206,6 +209,8 @@ type NetworkCheckResult struct {
 	// NoPassword is a cache that turned nix away when it asked for
 	// NoPasswordFor, so that nix gave up.
 	NoPassword, NoPasswordFor string
+	// NoNamespaces: nix may not build what evaluation needs, here or on another machine.
+	NoNamespaces bool
 	// Killed is the derivation evaluation needed and whose build was killed.
 	Killed   string
 	Reason   string
@@ -226,6 +231,12 @@ func CheckDegradedNetwork(planText string, nixRC int) NetworkCheckResult {
 		}
 		if anyLine(planText, reDaemonDied) {
 			return NetworkCheckResult{CannotJudge: true, DaemonDied: true, Reason: "the nix daemon died mid-plan - infrastructure, not this lock", Evidence: uniqHead(fiveXXEvidence(planText), 5)}
+		}
+		if anyLine(planText, reNoNamespaces) {
+			return NetworkCheckResult{
+				CannotJudge: true, NoNamespaces: true, Reason: "nix has to build a package to evaluate this flake, but is not allowed the namespaces it needs",
+				Incomplete: anyLine(planText, reCacheInfoDown), Evidence: uniqHead(matchingLines(planText, reCacheInfoDown), 5),
+			}
 		}
 		if drv := killedBuild(planText); drv != "" {
 			return NetworkCheckResult{CannotJudge: true, Killed: drv, Reason: "the build of " + drv + " was killed, and nix needs it to evaluate"}

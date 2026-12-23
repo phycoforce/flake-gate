@@ -39,7 +39,7 @@ func TestDryRunArgs_OverrideBeatsAcceptedFlakeConfig(t *testing.T) {
 		ExtraArgs:            []string{"--override-input", "nixpkgs", "x"},
 	})
 	want := "build .#x --dry-run --accept-flake-config --no-write-lock-file --option narinfo-cache-positive-ttl 3600 --option narinfo-cache-negative-ttl 0 --store /tmp/s" +
-		" --option accept-flake-config false --option substituters https://a https://b --override-input nixpkgs x --option eval-cache false"
+		" --option accept-flake-config false --option substituters https://a https://b --override-input nixpkgs x --option sandbox-fallback false --option eval-cache false"
 	if got := strings.Join(args, " "); got != want {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}
