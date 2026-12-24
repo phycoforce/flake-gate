@@ -119,8 +119,12 @@ Most wrong passes so far came from one of these.
 ## Releases
 
 The version is in `nix/package.nix` and in every `vX.Y.Z` in `README.md`,
-except the one under Origin. Merge, wait for CI on `main` to pass, then tag.
-Releases are immutable, so check the version in both files before that. The
-notes say what may change for users.
+except the one under Origin. Merge, wait for CI on `main` to pass, then tag:
+GitHub refuses a `v*` tag on a commit that has not passed. Releases are
+immutable, so check the version in both files before that. The notes say what
+may change for users.
 [den-nix](https://github.com/phycoforce/den-nix) pins a release and is the first
 real user of each one.
+
+A release keeps the Go of its `flake.lock`. The weekly `govulncheck` looks at the
+newest release, and stays red until one with a fixed Go is out.

@@ -31,6 +31,7 @@
                 pkgs.go
                 pkgs.nixfmt
                 pkgs.shellcheck
+                pkgs.zizmor
               ];
               src = nixpkgs.lib.cleanSource ./.;
             }
@@ -42,6 +43,7 @@
               find . -name '*.nix' -exec nixfmt --check {} +
               shellcheck tests/*.sh
               actionlint .github/workflows/*.yml
+              zizmor --offline .github/workflows
               touch $out
             '';
       });
