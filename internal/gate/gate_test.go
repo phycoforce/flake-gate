@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -289,6 +290,116 @@ func TestRun_NixRefusesToBuild(t *testing.T) {
 	}
 }
 
+// Nothing here may build it, or not now.
+func TestRun_NoMachineToBuild(t *testing.T) {
+	const none, away = "error: unable to start any build; either set '--max-jobs'\n", "cannot build on 'ssh://h': error: failed to start SSH connection to 'h'\n"
+	const setup = "let a machine build it: set max-jobs to 1 or more in nix.conf, or add a machine to builders that has the system and the features nix asks for."
+	up, down := allUpServer(t, 200).URL, downServer(t).URL
+	for name, c := range map[string]struct {
+		said              string
+		cold              bool
+		caches            []string
+		advice            string
+		permanent, cannot bool
+	}{
+		"cold":                 {none, true, []string{up}, "run this without --cold, or " + setup, true, true},
+		"not cold":             {none, false, []string{up}, setup, true, true},
+		"a builder is offline": {away + none, false, []string{up}, "re-run it once the remote builder answers. Above, nix says why it did not.", false, true},
+		"a mistake in it":      {"error: bad machine specification: x\n", false, []string{up}, "correct builders in nix.conf, or the file it names.", true, true},
+		"a cache is down":      {none, false, []string{up, down}, "re-run once every cache answers. To see for yourself: curl -I " + down + "/nix-cache-info", false, false},
+		"a hook":               {"error: program '/hook' failed with exit code 1\n", false, []string{up}, "re-run it. If that does not help, correct that hook, or take it out of nix.conf.", false, true},
+		"not its repository":   {"error: opening Git repository \"/it's\": repository path '/it's/.git' is not owned by current user\n", true, []string{up}, `if you trust it, run: git config --global --add safe.directory '/it'\''s'`, true, true},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: c.said, NixRC: 1, Cold: c.cold, Policy: testPolicy(t, c.caches, 2000, 25)})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent != c.permanent || res.CannotBuild != c.cannot || res.Eval != nil || last != "   nothing was judged; "+c.advice {
+			t.Errorf("%s: got %+v", name, res)
+		}
+	}
+}
+
+// With the flake's own settings, the mistake may be in there. And git does not follow symlinks.
+func TestRun_WhereToCorrectIt(t *testing.T) {
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(real, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for said, advice := range map[string]string{
+		"error: bad machine specification: x\n": "correct builders in nix.conf or the flake's nixConfig, or the file it names.",
+		"error: opening Git repository \"" + link + "\": repository path '" + real + "' is not owned by current user\n": "if you trust it, run: git config --global --add safe.directory " + real,
+	} {
+		in := Input{PlanText: said, NixRC: 1, Policy: testPolicy(t, []string{allUpServer(t, 200).URL}, 2000, 25)}
+		in.Policy.AcceptFlakeConfig = true
+		if res := Run(context.Background(), noopProbeClient(), stubHydraClient(), in); res.Stderr[len(res.Stderr)-1] != "   nothing was judged; "+advice {
+			t.Errorf("%s got %q", said, res.Stderr)
+		}
+	}
+}
+
+// Only what is there to download may use the network. Any other builder that asks for it is
+// broken, whatever it says.
+func TestRun_AnOutageInABuilder(t *testing.T) {
+	const name = "n74d4i153bzfbsix6n771vgb1y8k82gn-x.nix.drv"
+	said := func(why string) string {
+		return "error: builder for '/nix/store/" + name + "' failed with exit code 1;\n       last 1 log lines:\n       > curl: (" + why + "\n       > error: cannot download x.nix from any mirror\n"
+	}
+	const refused, broken, gone = "7) Failed to connect to h", "18) end of response with 9 bytes missing", "22) The requested URL returned error: 404"
+	const fetches, builds = "", "x" // the path of its output, if that is known
+	up, down := allUpServer(t, 200).URL, downServer(t).URL
+	for what, c := range map[string]struct {
+		why, output              string
+		cache                    string
+		verdict                  Verdict
+		noSource, cannot, silent bool
+	}{
+		"an outage":                    {refused, fetches, up, CannotJudge, true, false, false},
+		"and a cache is down":          {refused, fetches, down, CannotJudge, false, false, false},
+		"it breaks off":                {broken, fetches, up, CannotJudge, false, true, false},
+		"the file is gone":             {gone, fetches, up, Violation, false, false, false},
+		"a package asks for it":        {refused, builds, up, Violation, false, false, false},
+		"nix does not say what it was": {refused, fetches, up, Violation, false, false, true},
+		"nix shows another one":        {refused, "another", up, Violation, false, false, false},
+	} {
+		in := Input{PlanText: said(c.why), NixRC: 1, Policy: testPolicy(t, []string{c.cache}, 2000, 25), LoadDerivations: func(drvs []string) ([][]byte, error) {
+			if c.silent || !slices.Equal(drvs, []string{"/nix/store/" + name}) {
+				return nil, errors.New("no such path")
+			}
+			if c.output == "another" {
+				return [][]byte{[]byte("{}")}, nil
+			}
+			return [][]byte{[]byte(drvJSON(name, "", "", "", c.output))}, nil
+		}}
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), in)
+		if res.Verdict != c.verdict || res.Permanent || res.NoSource != c.noSource || res.CannotBuild != c.cannot {
+			t.Errorf("%s: got %+v", what, res)
+		}
+	}
+}
+
+// What one input needs from a server is not what all need from a cache.
+func TestRun_AnOutageOfAServer(t *testing.T) {
+	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer private.Close()
+	up, down := allUpServer(t, 200).URL, downServer(t).URL
+	for _, c := range []struct {
+		address, cache string
+		noSource       bool
+	}{
+		{"https://h/x.tar.gz", up, true},
+		{"https://h/0.narinfo", up, false},
+		{"https://h/x.tar.gz", down, false},
+		{"https://h/x.tar.gz", private.URL, true}, // it will be like that every night
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: "error: unable to download '" + c.address + "': HTTP error 503\n", NixRC: 1, Policy: testPolicy(t, []string{c.cache}, 2000, 25)})
+		if res.Verdict != CannotJudge || res.Permanent || res.CannotBuild || res.NoSource != c.noSource {
+			t.Errorf("%+v: got %+v", c, res)
+		}
+	}
+}
+
 // A cache answers with something damaged. Only one input may need that, but if a cache
 // is down as well, waiting is better.
 func TestRun_ADamagedDownloadIsCannotJudge(t *testing.T) {
@@ -310,7 +421,7 @@ func TestRun_ADamagedDownloadIsCannotJudge(t *testing.T) {
 		cannot bool
 		advice string
 	}{
-		{[]string{up}, true, "re-run it. If that does not help, look at what nix says about the download."},
+		{[]string{up}, true, "re-run it. If that does not help, look at what nix says about the download, or delete ~/.cache/nix, where it may have kept half of it."},
 		{[]string{up, down}, false, "re-run once every cache answers. To see for yourself: curl -I " + down + "/nix-cache-info"},
 	} {
 		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: said, NixRC: 1, Cold: true, Policy: testPolicy(t, c.caches, 2000, 25)})

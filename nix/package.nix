@@ -9,7 +9,7 @@
 let
   flake-gate = buildGoModule (finalAttrs: {
     pname = "flake-gate";
-    version = "0.8.6";
+    version = "0.8.7";
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [

@@ -60,7 +60,7 @@ build*)
 	[ -z "$STUB_PLAN" ] || { echo "$STUB_PLAN" >&2; exit 1; }
 	if [ -n "$STUB_BLIP" ] && ! [ -e "$STUB_BLIP" ]; then # down for the first plan only
 		touch "$STUB_BLIP"
-		echo "error: unable to download 'https://h/x': HTTP error 502" >&2
+		echo "error: unable to download 'https://h/x.narinfo': HTTP error 502" >&2
 		exit 1
 	fi
 	moved=$(sed -n '/"rev":"new"/s/.*"\([abc]\)-node".*/\1/p' flake.lock)
@@ -257,6 +257,9 @@ func TestExecuteUpdate_ABuildThatCannotStart(t *testing.T) {
 		"for all, and forever": {"cannot set host name: Operation not permitted", " ", "no", 2, "old old old", reason + "cannot set host name: Operation not permitted. No input was blamed or committed; re-running will not help, see the run log.", 5},
 		"busy":                 {"unable to fork: Resource temporarily unavailable", "b", "no", 0, "new old new", "| b | held | " + reason + "unable to fork: Resource temporarily unavailable - see the run log |", 7},
 		"busy for all":         {"unable to fork: Resource temporarily unavailable", " ", "no", 2, "old old old", reason + "unable to fork: Resource temporarily unavailable. No input was blamed or committed; re-run it. If that does not help, there may be too many processes, ", 5},
+		"no builder":           {"unable to start any build; either set '--max-jobs'", "b", "no", 0, "new old new", "| b | held | nix has to build a package to evaluate this flake, but has no machine that can: unable to start any build - see the run log |", 6},
+		"a hook fails once":    {"program '/hook' failed with exit code 1", "b", "", 0, "new new new", "| b | kept | new |", 7},
+		"not its repository":   {"opening Git repository \"/r\": repository path '/r' is not owned by current user", "b", "no", 0, "new old new", "| b | held | nix does not read a git repository of another user: repository path '/r' is not owned by current user - see the run log |", 6},
 		"busy once":            {"unable to fork: Resource temporarily unavailable", "b", "", 0, "new new new", "| b | kept | new |", 7},
 	} {
 		r := newRig(t)
@@ -268,6 +271,36 @@ func TestExecuteUpdate_ABuildThatCannotStart(t *testing.T) {
 		}
 		if n := strings.Count(slurp(r.log), "|build "); n != c.plans {
 			t.Errorf("%s: nix planned %d times, want %d", name, n, c.plans)
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.summary) {
+			t.Errorf("%s: summary:\n%s", name, got)
+		}
+	}
+}
+
+// A new version needs a server that does not answer, maybe never again. Every night, that
+// may only hold this input. The rest waits for it once.
+func TestExecuteUpdate_AServerThatOnlyOneInputNeeds(t *testing.T) {
+	const git = "fatal: unable to access 'https://gone/x.git/': Could not resolve host: gone\nerror: Failed to fetch git repository 'https://gone/x.git'"
+	const held = "| b | held | a server that its new version needs does not answer - see the run log; tried again next time |"
+	for name, c := range map[string]struct {
+		says, needs, once string
+		code              int
+		lock, summary     string
+	}{
+		"a tarball":             {"error: unable to download 'https://gone/x.tar.gz': HTTP error 503", "b", "no", 0, "new old new", held},
+		"a git repository":      {git, "b", "no", 0, "new old new", held},
+		"it comes back":         {git, "b", "", 0, "new new new", "| b | kept | new |"},
+		"the current lock, too": {git, " ", "no", 2, "old old old", "nix failed on a network error, not on this lock. No input was blamed or committed"},
+		"a cache":               {"error: unable to download 'https://gone/x.narinfo': HTTP error 503", "b", "no", 2, "old old old", "nix failed on a network error, not on this lock. No input was blamed or committed"},
+		"it is gone":            {"fatal: repository 'https://h/x.git/' not found\nerror: Failed to fetch git repository 'https://h/x.git'", "b", "no", 0, "new old new", "| b | held | eval failed: Failed to fetch git repository 'https://h/x.git' - see the run log |"},
+	} {
+		r := newRig(t)
+		t.Setenv("STUB_KILLED", c.needs)
+		t.Setenv("STUB_KILLED_ONCE", c.once)
+		t.Setenv("STUB_KILLED_SAYS", c.says)
+		if code, err := r.run(t, updateArgs{CI: true}); code != c.code || err != nil || r.state(t) != c.lock {
+			t.Errorf("%s: code %d, err %v, lock %s", name, code, err, r.state(t))
 		}
 		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.summary) {
 			t.Errorf("%s: summary:\n%s", name, got)

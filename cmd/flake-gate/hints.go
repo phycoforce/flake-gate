@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/phycoforce/flake-gate/internal/gate"
 )
 
 // version is set when nix builds the package.
@@ -91,12 +93,4 @@ func sameDir(found, self string) bool {
 // options, a "^" outputs, and Lix does not even take a space.
 var plainPath = regexp.MustCompile(`^[a-zA-Z0-9_./+=,-]+$`)
 
-var plainWord = regexp.MustCompile(`^[a-zA-Z0-9_./:=@%+,#-]+$`)
-
-// quote makes a word safe to paste into a shell.
-func quote(word string) string {
-	if plainWord.MatchString(word) {
-		return word
-	}
-	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
-}
+var quote = gate.Quote

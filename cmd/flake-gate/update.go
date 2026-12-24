@@ -466,6 +466,7 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 		if !res.CannotBuild || !res.Permanent {
 			j.Next = res.Next
 		}
+		j.NoSource = res.NoSource
 		for _, h := range res.Health {
 			if !h.Up {
 				j.Down = append(j.Down, fmt.Sprintf("%s (%s)", nixconf.Shown(h.Sub), h.Code))

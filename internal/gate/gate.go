@@ -9,8 +9,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"path"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -71,7 +74,8 @@ type Result struct {
 	Permanent   bool               // a cannot-judge that no re-run will clear
 	Refused     string             // set if the reason is packages signed with a key nix does not trust
 	Killed      string             // set if the reason is a package that was killed while evaluation built it
-	CannotBuild bool               // set if the reason is that nix cannot build what evaluation needs, here or now
+	CannotBuild bool               // set if the reason is that nix cannot build or read what evaluation needs, here or now
+	NoSource    bool               // set if the reason is an outage, but not of a cache
 	Next        string             // what to do about that
 	Summary     string             // the one ">> flake-gate: ..." line (empty on early exits)
 	Stderr      []string
@@ -147,16 +151,31 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			}
 			return cannotJudge(net.Reason, nil, health)
 		}
+		if !net.CannotJudge {
+			net = in.failedDownload(net)
+		}
+		if net.NotOwned != "" {
+			if real, err := filepath.EvalSymlinks(net.NotOwned); err == nil {
+				net.NotOwned = real // git goes by nothing else
+			}
+			res := cannotEverJudge(net.Reason, "if you trust it, run: git config --global --add safe.directory "+Quote(net.NotOwned), health)
+			res.CannotBuild = true
+			return res
+		}
 		if net.NoNamespaces || net.NotStarted != "" || net.Files || net.Damaged {
 			// Maybe nix only has to build it because of an outage.
 			o := outageOf(net, health, turnedAway)
 			down := o.any && !o.lasts
+			conf := "nix.conf"
+			if in.Policy.AcceptFlakeConfig {
+				conf = "nix.conf or the flake's nixConfig"
+			}
 			advice := "allow user namespaces where nix builds. On Ubuntu: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
 			switch {
 			case down:
 				advice = o.advice
 			case net.Damaged:
-				advice = "re-run it. If that does not help, look at what nix says about the download."
+				advice = "re-run it. If that does not help, look at what nix says about the download, or delete ~/.cache/nix, where it may have kept half of it."
 			case net.Files && in.Cold:
 				advice = "make sure that the disk has room, and that nix can write to its own files, such as ~/.cache/nix. To put the empty store on another disk, set TMPDIR."
 			case net.Files:
@@ -165,6 +184,14 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 				advice = "set TMPDIR to a directory that is not inside one others can write to, such as /root. If build-dir is set in nix.conf, the same goes for that."
 			case net.Setting == "build-dir":
 				advice = "set build-dir in the nix.conf there to a directory that is not inside one others can write to, or leave it out."
+			case net.Setting == "max-jobs" && net.Forbidden:
+				advice = "let a machine build it: set max-jobs to 1 or more in " + conf + ", or add a machine to builders that has the system and the features nix asks for."
+			case net.Setting == "max-jobs":
+				advice = "re-run it once the remote builder answers. Above, nix says why it did not."
+			case net.Setting == "hook":
+				advice = "re-run it. If that does not help, correct that hook, or take it out of " + conf + "."
+			case net.Setting == "builders":
+				advice = "correct builders in " + conf + ", or the file it names."
 			case net.Setting != "":
 				advice = "correct " + net.Setting + " in the nix.conf there, or add these users."
 			case net.Forbidden:
@@ -187,7 +214,9 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 			return res
 		}
 		if net.CannotJudge {
-			return cannotJudge(net.Reason, net.Evidence, health)
+			res := cannotJudge(net.Reason, net.Evidence, health)
+			res.NoSource = net.OnlySources && !slices.ContainsFunc(health, func(h probe.Health) bool { return !h.Up && h.Fix == "" })
+			return res
 		}
 		cause := nixplan.ClassifyEvalFailure(in.PlanText)
 		stderr := append(splitLines(in.PlanText), "!! flake-gate: evaluation failed (see above).")
@@ -640,6 +669,36 @@ func Run(ctx context.Context, probeClient *probe.Client, hydraClient *hydra.Clie
 		NotMeasured:      notMeasured,
 		Settled:          settled,
 	}
+}
+
+// failedDownload is what net becomes if nix only failed because sources could not be
+// downloaded. The log of any other builder proves nothing: it has no network.
+func (in Input) failedDownload(net nixplan.NetworkCheckResult) nixplan.NetworkCheckResult {
+	failed := nixplan.FailedBuilds(in.PlanText)
+	why := nixplan.CheckFetchers(slices.Collect(maps.Values(failed)))
+	if !why.CannotJudge || in.LoadDerivations == nil {
+		return net
+	}
+	docs, err := in.LoadDerivations(slices.Sorted(maps.Keys(failed)))
+	if err != nil {
+		return net
+	}
+	derivs, err := classify.Parse(docs...)
+	rows := classify.Classify(derivs)
+	if err != nil || len(rows) != len(failed) || slices.ContainsFunc(rows, func(r classify.Row) bool { return r.Kind != classify.FOD }) {
+		return net
+	}
+	return why
+}
+
+var plainWord = regexp.MustCompile(`^[a-zA-Z0-9_./:=@%+,#-]+$`)
+
+// Quote makes a word safe to paste into a shell.
+func Quote(word string) string {
+	if plainWord.MatchString(word) {
+		return word
+	}
+	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
 }
 
 // UnreadableNix is the advice when no re-run can help.

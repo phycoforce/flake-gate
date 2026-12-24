@@ -110,6 +110,8 @@ var (
 	reStopped = regexp.MustCompile(`^(interrupted by (the )?user|interrupted daemon connection|\w+ of '[^']*' was interrupted)$`)
 	// Any other feature is one that only this flake wants.
 	reFeatureOff = regexp.MustCompile(`^experimental \w+ feature '(nix-command|flakes)' is disabled\b`)
+	// A mistake in the address of the store, in its options, or in where it is.
+	reBadStore = regexp.MustCompile(`^(?:don't know how to open Nix store|Cannot parse Nix store|the path .* is a symlink; this is not allowed|(?:store directory path .* is )?not an absolute path|experimental \w+ feature '[^']*' is disabled|(?:Boolean )?setting '[^']*' (?:has invalid value|is a path and)|invalid (?:URI|SSH) |current Nix store schema is version |.*(?:: Not a directory|' is not a directory)$)`)
 	// The store, or a cache like ssh://, is not there, refuses, or goes away meanwhile.
 	reNoStore = regexp.MustCompile(`^(?:cannot connect to socket at |could not connect to any lix socket |cannot open connection to remote store |failed to start SSH connection to |cannot connect to '|Nix daemon disconnected unexpectedly|(?:async )?stream ended|(?:reading from file|writing to file|(?:read|write) of [0-9]+ bytes|(?:read|write) failed): (?:Connection reset by peer|Broken pipe)$)`)
 )
@@ -280,6 +282,9 @@ func Works(ctx context.Context, opts DryRunOptions) error {
 	_, err = output(ctx, readable(ctx, opts.Dir, append([]string{"config", "show"}, settings...)...))
 	if errors.As(err, &failed) && !errors.Is(err, ErrStopped) {
 		return misconfigured(why, failed, args)
+	}
+	if reBadStore.MatchString(lastError(said)) {
+		return Trouble{Why: why, Next: "correct what nix complains about. The store is set in $FLAKE_GATE_STORE, in $NIX_REMOTE or in nix.conf.", Permanent: true}
 	}
 	return Trouble{Why: why, Next: "re-run it. If that does not help, correct what nix complains about, or start the nix daemon."}
 }

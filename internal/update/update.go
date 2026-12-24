@@ -45,6 +45,7 @@ type Judgement struct {
 	ByAccident bool
 	// The rest is only set on CannotJudge.
 	Permanent bool     // no re-run will clear it
+	NoSource  bool     // no cache is down, but a server that evaluation gets sources from
 	Killed    bool     // nix or a build was killed, or cannot run here, which is no outage
 	Next      string   // what to do about it, if that is known
 	Down      []string // unreachable substituters
@@ -104,6 +105,7 @@ type run struct {
 	before  map[string]string // pins of the lock everything started from
 	moved   []string          // inputs with a newer tip, in target order
 	failed  map[string]string // why a combination does not pass, by comboKey
+	judged  bool              // the last good lock could be, so an outage is about what is new
 }
 
 // maxCombinations bounds the search among held inputs. It covers every
@@ -342,8 +344,11 @@ func (r *run) tryOne(name string) (*Judgement, error) {
 // those were judged.
 func (r *run) combine() error {
 	for tries := 0; ; {
-		// One that did not even fetch spoils every combination it is in.
-		held := slices.DeleteFunc(r.with(Held), func(n string) bool { return r.results[n].Reason == notFetched })
+		// One that did not even fetch spoils every combination it is in, and so does one
+		// whose server is gone.
+		held := slices.DeleteFunc(r.with(Held), func(n string) bool {
+			return r.results[n].Reason == notFetched || r.results[n].Reason == unreachable.Reason
+		})
 		progress := false
 		for _, group := range combinations(held) {
 			key := r.comboKey(group)
@@ -438,8 +443,26 @@ func (r *run) judge(label string) (Judgement, error) {
 	if err == nil {
 		err = r.ctx.Err()
 	}
-	return j, err
+	if err != nil || label == CurrentLock || !j.NoSource {
+		r.judged = r.judged || err == nil && j.Verdict != nixplan.CannotJudge && label == CurrentLock
+		return j, err
+	}
+	if !r.judged {
+		// Maybe only one new version needs that server, and maybe it is gone for good.
+		if err := r.ws.Restore(); err != nil {
+			return j, err
+		}
+		// If it can only not be built here, a new version may do without that.
+		if now, err := r.judge(CurrentLock); err != nil || !r.judged && !now.Killed {
+			return j, err
+		}
+		r.judged = true
+	}
+	return unreachable, nil
 }
+
+// unreachable holds an input whose new version needs a server that does not answer.
+var unreachable = Judgement{Verdict: nixplan.Violation, Reason: "a server that its new version needs does not answer - see the run log; tried again next time", ByAccident: true}
 
 func (r *run) keep(names []string) error {
 	pins, err := r.ws.Pins()
@@ -452,6 +475,7 @@ func (r *run) keep(names []string) error {
 			r.results[n] = Input{Name: n, Status: Current}
 		}
 	}
+	r.judged = true
 	return r.ws.Save()
 }
 
