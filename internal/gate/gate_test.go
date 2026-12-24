@@ -269,6 +269,57 @@ func TestRun_NotStartedIsCannotJudge(t *testing.T) {
 	}
 }
 
+// As root, nix is particular about where it builds, and as whom.
+func TestRun_NixRefusesToBuild(t *testing.T) {
+	const place, users = "error: Path \"/tmp\" is world-writable or a symlink. That's not allowed for security.\n", "error: the group 'nixbld' specified in 'build-users-group' does not exist\n"
+	up := []string{allUpServer(t, 200).URL}
+	for name, c := range map[string]struct {
+		said   string
+		cold   bool
+		advice string
+	}{
+		"cold":              {place, true, "run this without --cold, or set TMPDIR to a directory that is not inside one others can write to, such as /root. If build-dir is set in nix.conf, the same goes for that."},
+		"through a daemon":  {place, false, "set build-dir in the nix.conf there to a directory that is not inside one others can write to, or leave it out."},
+		"without the users": {users, false, "correct build-users-group in the nix.conf there, or add these users."},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: c.said, NixRC: 1, Cold: c.cold, Policy: testPolicy(t, up, 2000, 25)})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || !res.Permanent || !res.CannotBuild || res.Eval != nil || last != "   nothing was judged; "+c.advice {
+			t.Errorf("%s: got %+v", name, res)
+		}
+	}
+}
+
+// A cache answers with something damaged. Only one input may need that, but if a cache
+// is down as well, waiting is better.
+func TestRun_ADamagedDownloadIsCannotJudge(t *testing.T) {
+	// A full disk is as little a verdict.
+	for cold, advice := range map[bool]string{
+		true:  "run this without --cold, or make sure that the disk has room, and that nix can write to its own files, such as ~/.cache/nix. To put the empty store on another disk, set TMPDIR.",
+		false: "make sure that the disk has room, and that nix can write to its own files, such as ~/.cache/nix.",
+	} {
+		in := Input{PlanText: "error: writing to file: No space left on device\n", NixRC: 1, Cold: cold, Policy: testPolicy(t, []string{allUpServer(t, 200).URL}, 2000, 25)}
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), in)
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent || !res.CannotBuild || last != "   nothing was judged; "+advice {
+			t.Errorf("a full disk, cold %v: got %+v", cold, res)
+		}
+	}
+	const said = "error: some substitutes for the outputs of derivation '/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-x.drv' failed (usually happens due to networking issues)\n"
+	up, down := allUpServer(t, 200).URL, downServer(t).URL
+	for _, c := range []struct {
+		caches []string
+		cannot bool
+		advice string
+	}{
+		{[]string{up}, true, "re-run it. If that does not help, look at what nix says about the download."},
+		{[]string{up, down}, false, "re-run once every cache answers. To see for yourself: curl -I " + down + "/nix-cache-info"},
+	} {
+		res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: said, NixRC: 1, Cold: true, Policy: testPolicy(t, c.caches, 2000, 25)})
+		if last := res.Stderr[len(res.Stderr)-1]; res.Verdict != CannotJudge || res.Permanent || res.CannotBuild != c.cannot || res.Eval != nil || res.Stderr[0]+"\n" != said || last != "   nothing was judged; "+c.advice {
+			t.Errorf("%v: got %+v", c.caches, res)
+		}
+	}
+}
+
 func TestRun_GenericEvalFailureIsViolation(t *testing.T) {
 	plan := "error: attribute 'doesNotExist' missing\n"
 	res := Run(context.Background(), noopProbeClient(), stubHydraClient(), Input{PlanText: plan, NixRC: 1, Policy: testPolicy(t, nil, 2000, 25)})

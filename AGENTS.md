@@ -92,11 +92,19 @@ Most wrong passes so far came from one of these.
   fails like a broken package. So `sandbox-fallback` is switched off there.
 - Before it builds, Nix only tests for user, mount and PID namespaces. If anything
   else is forbidden that a sandbox needs, it fails halfway, with another message.
+- Nix takes no store below a symlink. As root, Nix 2.30 and newer do not build
+  below a directory that others can write to, and `/tmp` is one.
+- A mistake in `nix.conf` and one in a flake's `nixConfig` get the same words, and a
+  missing daemon gets many. So `Works` in `nixexec` lets Nix plan something else.
+- A download that breaks off is `HTTP error 200` to Nix, or a truncated archive. That
+  can be so every night, so it only holds the input, unlike an outage. In Lix 2.95,
+  an outage is only a warning before `some substitutes ... failed`.
 - `experimental-features` in a flake's `nixConfig` replaces the user's, and can
   switch `flakes` off in Nix, not in Lix. On the command line, a feature only
   counts for that one call.
 - Wording and formats differ between versions, and between Nix and Lix.
-  `FORCE_COLOR` and a setting in `nix.conf` can change them too.
+  `FORCE_COLOR`, `IN_SYSTEMD`, the language and a setting in `nix.conf` can change
+  them too.
 
 ## Releases
 

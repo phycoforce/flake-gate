@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,7 +31,9 @@ type program struct {
 func newProgram(t *testing.T, nix, policy string, args ...string) *program {
 	t.Helper()
 	p := &program{dir: t.TempDir(), tmp: t.TempDir()}
-	for name, data := range map[string]string{"nix": "#!/bin/sh\n" + nix, "policy.json": policy, "flake.nix": ""} {
+	syscall.ForkLock.RLock() // a process that a parallel test starts now would keep nix open: text file busy
+	defer syscall.ForkLock.RUnlock()
+	for name, data := range map[string]string{"nix": "#!/bin/sh\n" + works + nix, "policy.json": policy, "flake.nix": ""} {
 		if err := os.WriteFile(filepath.Join(p.dir, name), []byte(data), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -143,8 +147,9 @@ func TestCheck_AStoppedNixIsNoBrokenFlake(t *testing.T) {
 func TestCheck_WithoutTheConfigOfNixThereIsNoVerdict(t *testing.T) {
 	for how, says := range map[string]string{
 		"kill -KILL $$":                    "nix was stopped (signal: killed)\n   nothing was judged; re-run it. If that does not help, there may not be enough memory.\n",
-		"echo 'error: broken' >&2; exit 1": "exit status 1, broken\n   nothing was judged; correct what nix complains about, in a nix.conf or in the arguments after --.\n",
-		"echo '{}'; exit":                  "its answer is not in a known form\n   nothing was judged; this gate cannot read this nix's output - update flake-gate, or run it with an older nix.\n",
+		"echo 'error: broken' >&2; exit 1": "exit status 1, broken\n   nothing was judged; correct what nix complains about, in a nix.conf or in $NIX_CONFIG. To see the line: nix config show\n",
+		"echo 'error: Resource temporarily unavailable' >&2; exit 1": "exit status 1, Resource temporarily unavailable\n   nothing was judged; re-run it. If that does not help, there may be too many processes, or not enough memory.\n",
+		"echo '{}'; exit": "its answer is not in a known form\n   nothing was judged; this gate cannot read this nix's output - update flake-gate, or run it with an older nix.\n",
 	} {
 		for _, args := range [][]string{{"check", "--json", "r"}, {"check", "--json", "r", "--write-baseline"}, {"check", "--json", "r", "--cold"}} {
 			t.Run("", func(t *testing.T) {
@@ -155,10 +160,164 @@ func TestCheck_WithoutTheConfigOfNixThereIsNoVerdict(t *testing.T) {
 				if p.ProcessState.ExitCode() != 2 || !strings.Contains(p.said.String(), "?? flake-gate: cannot tell which caches nix uses: "+says) || slurp(filepath.Join(p.dir, "flake-gate-baseline.txt")) != "" {
 					t.Errorf("%s, %v: ended with %v, said\n%s", how, args, p.ProcessState, &p.said)
 				}
-				if permanent := strings.Contains(slurp(filepath.Join(p.dir, "r")), `"permanent": true`); permanent != (how != "kill -KILL $$") {
+				if permanent := strings.Contains(slurp(filepath.Join(p.dir, "r")), `"permanent": true`); permanent == strings.Contains(says, "re-run it") {
 					t.Errorf("%s, %v: permanent: %v", how, args, permanent)
 				}
 			})
+		}
+	}
+}
+
+// The flake is not to blame if nix cannot build anything else either.
+func TestCheck_NixDoesNotWork(t *testing.T) {
+	for works, want := range map[string]struct {
+		code int
+		says string
+	}{
+		"0": {1, "!! flake-gate: evaluation failed (see above).\n"},
+		"1": {2, "error: no\n?? flake-gate: nix fails without this flake too: exit status 1\n   nothing was judged; re-run it. If that does not help, correct what nix complains about, or start the nix daemon.\n"},
+	} {
+		for _, cold := range []string{"--cold", "--cold=false"} {
+			p := newProgram(t, `case $1 in build) echo "error: no" >&2; exit 1 ;; esac`, `{"toplevel": ".#x"}`, "check", cold, "--json", "r")
+			p.Env = append(p.Env, "STUB_WORKS=exit "+works)
+			p.Run()
+			if evaluated := strings.Contains(slurp(filepath.Join(p.dir, "r")), `"eval": null`); p.ProcessState.ExitCode() != want.code || !strings.Contains(p.said.String(), want.says) || evaluated != (want.code == 2) {
+				t.Errorf("another build exits %s, %s: ended with %v, said\n%s", works, cold, p.ProcessState, &p.said)
+			}
+		}
+	}
+}
+
+// What nix said is printed, but nothing that may be secret.
+func TestCheck_NixDoesNotWork_KeepsSecrets(t *testing.T) {
+	p := newProgram(t, `echo "error: syntax error in configuration line 'access-tokens x=secret' in 'f'" >&2; exit 1`, `{"toplevel": ".#x"}`, "check", "--json", "r")
+	p.Env = append(p.Env, "STUB_WORKS=echo \"error: illegal configuration line 'secret' in 'f'\" >&2; exit 1")
+	p.Run()
+	if said := p.said.String() + slurp(filepath.Join(p.dir, "r")); p.ProcessState.ExitCode() != 2 || strings.Contains(said, "secret") || !strings.HasPrefix(said, "error: syntax error in configuration line '...' in 'f'\n") {
+		t.Errorf("ended with %v, said\n%s", p.ProcessState, said)
+	}
+}
+
+// Ctrl-C while nix is asked for something else is no broken nix.
+func TestCheck_StoppedWhileNixIsTried(t *testing.T) {
+	p := newProgram(t, `case $1 in build) echo "error: no" >&2; exit 1 ;; esac`, `{"toplevel": ".#x"}`, "check", "--cold")
+	p.Env = append(p.Env, `STUB_WORKS=touch "$HERE/ready"; exec sleep 50`)
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, filepath.Join(p.dir, "ready"))
+	p.Process.Signal(syscall.SIGINT)
+	p.Wait()
+	if p.said.String() != "flake-gate: interrupted, cleaning up\n" || len(p.leftovers(t)) > 0 {
+		t.Errorf("ended with %v, left %v, said\n%s", p.ProcessState, p.leftovers(t), &p.said)
+	}
+}
+
+// Nix takes no store below a symlink, and looks for a relative one in the repository.
+func TestCheck_ResolvesTMPDIR(t *testing.T) {
+	const nix = `case $1 in build) echo "$TMPDIR" >"$HERE/tmp"; while [ "$1" != --store ]; do shift; done; echo "$2" >"$HERE/store" ;; esac`
+	p := newProgram(t, nix+planOne, `{"toplevel": ".#x"}`)
+	real, err := filepath.EvalSymlinks(p.tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.dir, err = filepath.EvalSymlinks(p.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Mkdir(filepath.Join(p.dir, "repo"), 0o755), os.Symlink(p.tmp, filepath.Join(p.dir, "link")), os.Mkdir(filepath.Join(p.tmp, "below"), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	for tmp, want := range map[string]string{p.dir + "/link": real, "link": real, "link/below": real + "/below", "link/below/..": real, p.dir + "/link/below/../": real} {
+		sees := tmp // a check may need the short name
+		if !filepath.IsAbs(tmp) {
+			sees = p.dir + "/" + tmp
+		}
+		if strings.Contains(tmp, "..") { // which git and nix understand in different ways
+			sees = real
+		}
+		run := exec.Command(p.Path, "check", "--cold", "--repo", "repo", "--policy", "policy.json")
+		run.Dir, run.Env = p.dir, append(slices.Clone(p.Env), "TMPDIR="+tmp)
+		out, _ := run.CombinedOutput()
+		if store := slurp(filepath.Join(p.dir, "store")); !strings.HasPrefix(store, want+"/flake-gate.") || slurp(filepath.Join(p.dir, "tmp")) != sees+"\n" {
+			t.Errorf("%s: the store is %q, TMPDIR %q, and it said\n%s", tmp, store, slurp(filepath.Join(p.dir, "tmp")), out)
+		}
+		if left := p.leftovers(t); len(left) != 1 {
+			t.Errorf("%s: left %v", tmp, left)
+		}
+	}
+}
+
+// Below a directory with a "?", nix would use a store next to it, which nobody deletes.
+// The next check would find there what this one built.
+func TestCheck_NoPlaceForTheStore(t *testing.T) {
+	odd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	odd += "/a?b"
+	if err := os.Mkdir(odd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for tmp, why := range map[string]string{
+		"/gone": "lstat /gone: no such file or directory",
+		odd:     "nix takes the ? in " + odd + " for the start of options",
+	} {
+		p := newProgram(t, planOne, `{"toplevel": ".#x"}`, "check", "--cold", "--json", "r")
+		p.Env = append(p.Env, "TMPDIR="+tmp)
+		if p.Run(); p.ProcessState.ExitCode() != 2 || !strings.Contains(slurp(filepath.Join(p.dir, "r")), `"permanent": true`) || p.said.String() != "?? flake-gate: there is no place for the throwaway store of --cold: "+why+"\n   nothing was judged; set TMPDIR to another directory, which you can write to.\n" {
+			t.Errorf("%s: ended with %v, said\n%s", tmp, p.ProcessState, &p.said)
+		}
+	}
+}
+
+// A flake's own symlinks are in the store, and may lead to a key.
+func TestCleanupCold_StaysInItsDirectory(t *testing.T) {
+	outside, workdir := filepath.Join(t.TempDir(), "key"), filepath.Join(t.TempDir(), "w")
+	if err := errors.Join(os.WriteFile(outside, nil, 0o400), os.MkdirAll(workdir+"/s", 0o755), os.Symlink(outside, workdir+"/s/link"), os.WriteFile(workdir+"/s/f", nil, 0o400), os.Chmod(workdir+"/s", 0o555)); err != nil {
+		t.Fatal(err)
+	}
+	cleanupCold(workdir)
+	if info, err := os.Stat(outside); err != nil || info.Mode() != 0o400 {
+		t.Errorf("the file outside: %v, %v", info.Mode(), err)
+	}
+	if _, err := os.Lstat(workdir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("left its own directory: %v", err)
+	}
+}
+
+// As root, nix does not build below a directory that others can write to.
+func TestColdDir_AsRoot(t *testing.T) {
+	defer func(uid int, dirs []string) { euid, rootOnly = uid, dirs }(euid, rootOnly)
+	own, tmp, full := t.TempDir(), t.TempDir(), "/proc" // where nobody can create one
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(own, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		uid    int
+		dirs   []string
+		tmpdir string
+		want   string
+	}{
+		"root":                         {0, []string{"/gone", full, link}, "", own},
+		"root who chose a directory":   {0, []string{own}, tmp, tmp},
+		"a symlink":                    {1000, nil, link, own},
+		"root without a better one":    {0, []string{"/gone"}, "", os.TempDir()},
+		"anybody else, with no TMPDIR": {1000, []string{own}, "", os.TempDir()},
+	} {
+		euid, rootOnly = c.uid, c.dirs
+		want := c.want
+		if c.want != own && c.want != tmp {
+			want = "/tmp"
+		}
+		t.Setenv("TMPDIR", c.tmpdir)
+		dir, err := coldDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(dir)
+		if want, _ = filepath.EvalSymlinks(want); filepath.Dir(dir) != want {
+			t.Errorf("%s: got %s, want it in %s", name, dir, want)
 		}
 	}
 }

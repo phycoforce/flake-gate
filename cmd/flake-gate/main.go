@@ -117,6 +117,7 @@ func runCheck(args []string) int {
 		return 1
 	}
 
+	fixTMPDIR()
 	// No whole-run deadline: an expired one would mark every unprobed candidate
 	// unserved. Every HTTP call carries its own timeout.
 	ctx, stop := untilStopped()
@@ -214,24 +215,65 @@ var interrupted = gate.Result{Verdict: gate.CannotJudge, Reason: "interrupted"}
 func notRun(reason string, err error) (int, gate.Result) {
 	res := gate.Result{Verdict: gate.CannotJudge, Reason: reason + err.Error()}
 	next := "re-run it."
-	var failed *exec.ExitError
-	var off nixexec.FeatureOff
+	var trouble nixexec.Trouble
 	switch {
 	case errors.Is(err, nixexec.ErrStopped):
 		next = gate.MaybeNoMemory
-	case errors.As(err, &off):
-		next, res.Permanent = off.Next(), true
+	case errors.As(err, &trouble):
+		next, res.Permanent = trouble.Next, trouble.Permanent
 	case errors.Is(err, nixexec.ErrUnreadable):
 		next, res.Permanent = gate.UnreadableNix, true
-	case errors.As(err, &failed): // it asks nobody, so it will fail again
-		next, res.Permanent = "correct what nix complains about, in a nix.conf or in the arguments after --.", true
 	case errors.Is(err, exec.ErrNotFound):
 		next = "nix has to be on your PATH."
+	}
+	if trouble.Why != "" {
+		res.Next = next
 	}
 	res.Stderr = []string{"?? flake-gate: " + res.Reason, "   nothing was judged; " + next}
 	fmt.Fprintln(os.Stderr, strings.Join(res.Stderr, "\n"))
 	return 2, res
 }
+
+// fixTMPDIR makes it mean the same to nix and to checks, which run in another directory.
+func fixTMPDIR() {
+	tmp := os.Getenv("TMPDIR")
+	if strings.Contains(tmp, "..") { // the parent of a symlink is not the one in its path
+		if real, err := realPath(tmp); err == nil {
+			tmp = real
+		}
+	}
+	if abs, err := filepath.Abs(tmp); err == nil && tmp != "" {
+		os.Setenv("TMPDIR", abs)
+	}
+}
+
+// coldDir creates the directory for a throwaway store. Nix takes none below a symlink,
+// and as root it does not build in one below /tmp, or wherever others can write.
+func coldDir() (string, error) {
+	if euid == 0 && os.Getenv("TMPDIR") == "" {
+		for _, parent := range rootOnly {
+			if real, err := realPath(parent); err == nil {
+				if dir, err := os.MkdirTemp(real, "flake-gate.*"); err == nil {
+					return dir, nil
+				}
+			}
+		}
+	}
+	tmp, err := realPath(os.TempDir())
+	if err == nil && strings.Contains(tmp, "?") { // the store would be elsewhere, and never deleted
+		err = fmt.Errorf("nix takes the ? in %s for the start of options", tmp)
+	}
+	if err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(tmp, "flake-gate.*")
+}
+
+var (
+	euid = os.Geteuid()
+	// rootOnly is where only root can write. A container may lack the first two.
+	rootOnly = []string{"/var/lib", "/root", "/nix/var/nix"}
+)
 
 func inCI() bool { v := os.Getenv("CI"); return v != "" && v != "false" && v != "0" }
 
@@ -252,9 +294,11 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	// and never panics past this function.
 	store := os.Getenv("FLAKE_GATE_STORE")
 	if opts.Cold {
-		workdir, err := os.MkdirTemp("", "flake-gate.*")
+		workdir, err := coldDir()
 		if err != nil {
-			return 2, gate.Result{Verdict: gate.CannotJudge, Reason: "failed to create a throwaway store workdir: " + err.Error()}
+			res := gate.Result{Verdict: gate.CannotJudge, Reason: "there is no place for the throwaway store of --cold: " + err.Error(), Permanent: true}
+			fmt.Fprintf(os.Stderr, "?? flake-gate: %s\n   nothing was judged; set TMPDIR to another directory, which you can write to.\n", res.Reason)
+			return 2, res
 		}
 		defer cleanupCold(workdir)
 		if store == "" {
@@ -393,6 +437,19 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	if configErr != nil {
 		return notRun("", configErr)
 	}
+	if result.Eval != nil {
+		err := nixexec.Works(ctx, dryRun)
+		if ctx.Err() != nil {
+			return 2, interrupted
+		}
+		if err != nil { // it may only be a consequence of what nix said first
+			said := strings.TrimRight(nixconf.WithoutPasswords(stderrText), "\n")
+			fmt.Fprintln(os.Stderr, said)
+			code, res := notRun("", err)
+			res.Stderr = append(strings.Split(said, "\n"), res.Stderr...)
+			return code, res
+		}
+	}
 
 	opts.Built.settle(result.Settled)
 
@@ -427,14 +484,14 @@ func executeGate(ctx context.Context, opts executeOptions) (int, gate.Result) {
 	return int(result.Verdict), result
 }
 
-// cleanupCold restores u+w (a --cold store is read-only after use) then
-// removes the workdir, swallowing every
+// cleanupCold restores u+w on directories (a --cold store is read-only after
+// use) then removes the workdir, swallowing every
 // error - it must never panic or otherwise affect the exit code already
 // returned by executeGate.
 func cleanupCold(workdir string) {
 	defer func() { _ = recover() }()
 	_ = filepath.WalkDir(workdir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
+		if err != nil || !d.IsDir() { // a symlink may lead out of here, and Chmod follows it
 			return nil //nolint:nilerr // best-effort cleanup, never propagates
 		}
 		info, err := d.Info()

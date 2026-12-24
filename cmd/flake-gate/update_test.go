@@ -27,6 +27,7 @@ import (
 // update" moves the named ones to rev "new". The plan needs one package per
 // moved input, plus whatever $STUB_PLAN says.
 const stubNix = `#!/bin/sh
+` + works + `
 echo "$PWD|$*" >>"$STUB_LOG"
 ` + saysConfig + `
 case "$1 $2" in
@@ -300,6 +301,79 @@ func TestExecuteUpdate_AFeatureIsOff(t *testing.T) {
 			if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, "nix's experimental feature '"+feature+"' is switched off. No input was blamed or committed; ") || !strings.HasSuffix(got, "add this line at the end of your nix.conf, usually ~/.config/nix/nix.conf: extra-experimental-features = nix-command flakes\n") {
 				t.Errorf("%s %s: summary:\n%s", feature, submodule, got)
 			}
+		}
+	}
+}
+
+// The daemon restarts, or nix.conf has a mistake. That is no fault of an input.
+func TestExecuteUpdate_NixDoesNotWork(t *testing.T) {
+	const noDaemon = "echo \"error: cannot connect to socket at '/s': Connection refused\" >&2; exit 1"
+	for name, c := range map[string]struct {
+		call, says string // what fails, and how
+		works      string
+		code       int
+		fails      bool
+		summary    string
+	}{
+		"no daemon to fetch":        {`"flake update")`, noDaemon, "0", 2, false, "nix cannot reach its store or a cache: cannot connect to socket at '/s': Connection refused. No input was blamed or committed; re-run it. If that does not help, the nix daemon or that cache may not be running"},
+		"no daemon to judge":        {"build*)", noDaemon, "0", 2, false, "nix cannot reach its store or a cache: cannot connect to socket at '/s': Connection refused. No input was blamed or committed; re-run it. If that does not help, the nix daemon or that cache may not be running"},
+		"a mistake in nix.conf":     {`"flake "*)`, "echo 'error: broken' >&2; exit 1", "1", 2, false, "nix fails without this flake too: exit status 1. No input was blamed or committed; re-run it. If that does not help, correct what nix complains about, or start the nix daemon."},
+		"nothing can be built":      {"build*)", "echo 'error: broken' >&2; exit 1", "1", 2, false, "nix fails without this flake too: exit status 1. No input was blamed or committed; re-run it. If that does not help, correct what nix complains about, or start the nix daemon."},
+		"the flake is to be blamed": {`"flake "*)`, "echo 'error: broken' >&2; exit 1", "0", 1, true, ""},
+	} {
+		r := newRig(t)
+		t.Setenv("STUB_WORKS", "exit "+c.works)
+		nix := filepath.Join(filepath.Dir(r.log), "nix")
+		if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\ncase \"$1 $2\" in\n\"flake update\")", "\ncase \"$1 $2\" in\n"+c.call+" "+c.says+" ;;\n\"flake update\")", 1)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if code, err := r.run(t, updateArgs{CI: true}); code != c.code || (err != nil) != c.fails || r.state(t) != "old old old" {
+			t.Errorf("%s: code %d, err %v, lock %s", name, code, err, r.state(t))
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.summary) || name == "nothing can be built" && !strings.Contains(got, "\nerror: broken\n") {
+			t.Errorf("%s: summary:\n%s", name, got)
+		}
+	}
+}
+
+// The daemon restarts while an input is fetched, or while the flake is read because one
+// cannot be. It is back a moment later.
+func TestExecuteUpdate_WaitsForTheDaemon(t *testing.T) {
+	const away = `[ -e "$STUB_LOG.away" ] || { touch "$STUB_LOG.away"; echo "error: cannot connect to socket at '/s': Connection refused" >&2; exit 1; }`
+	for call, lock := range map[string]string{`"flake update")`: "new new new", `"flake metadata")`: "old new new"} {
+		for wait, code := range map[time.Duration]int{0: 2, time.Second: 0} {
+			r := newRig(t)
+			if call == `"flake metadata")` {
+				r.fetching(t, `case "$*" in *" a "*) echo "error: 404" >&2; exit 1 ;; esac`)
+			}
+			nix := filepath.Join(filepath.Dir(r.log), "nix")
+			if err := os.WriteFile(nix, []byte(strings.Replace(slurp(nix), "\n"+call+"\n", "\n"+call+"\n"+away+"\n", 1)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			want := lock
+			if code == 2 {
+				want = "old old old"
+			}
+			if got, err := r.run(t, updateArgs{Wait: wait}); got != code || err != nil || r.state(t) != want {
+				t.Errorf("%s, --wait %v: code %d, err %v, lock %s", call, wait, got, err, r.state(t))
+			}
+		}
+	}
+}
+
+// One input needs a package whose copy in the cache is damaged. The others do not.
+func TestExecuteUpdate_ADamagedDownload(t *testing.T) {
+	const reason = "| b | held | a download that nix needs to evaluate this flake is damaged or not complete - see the run log |"
+	for once, c := range map[string]struct{ lock, says string }{"no": {"new old new", reason}, "": {"new new new", "| b | kept | new |"}} {
+		r := newRig(t)
+		t.Setenv("STUB_KILLED", "b")
+		t.Setenv("STUB_KILLED_ONCE", once)
+		t.Setenv("STUB_KILLED_SAYS", "error: some substitutes for the outputs of derivation '/nix/store/0000000000000000000000000000000k-k.drv' failed (usually happens due to networking issues)")
+		if code, err := r.run(t, updateArgs{CI: true, Wait: time.Hour}); code != 0 || err != nil || r.state(t) != c.lock {
+			t.Errorf("once %q: code %d, err %v, lock %s", once, code, err, r.state(t))
+		}
+		if got := slurp(filepath.Join(r.out, "flake-update-summary.md")); !strings.Contains(got, c.says) {
+			t.Errorf("once %q: summary:\n%s", once, got)
 		}
 	}
 }

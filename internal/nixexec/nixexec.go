@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/phycoforce/flake-gate/internal/nixconf"
+	"github.com/phycoforce/flake-gate/internal/nixplan"
 )
 
 // DryRunOptions builds this exact argv shape:
@@ -53,6 +54,7 @@ type DryRunOptions struct {
 	// ExtraArgs is "--" passthrough (e.g. the check-tip task's
 	// --override-input).
 	ExtraArgs []string
+	expr      string // instead of the flake
 }
 
 // stopTime is how long nix gets to stop by itself, and signalTime how long the
@@ -62,24 +64,40 @@ var stopTime, signalTime = 5 * time.Second, time.Second
 // ErrStopped is a nix that something stopped, so its exit code means nothing.
 var ErrStopped = errors.New("nix was stopped")
 
-// FeatureOff is the experimental feature nix needs for all of this, but may not use.
-type FeatureOff string
-
-func (f FeatureOff) Error() string {
-	return "nix's experimental feature '" + string(f) + "' is switched off"
+// Trouble is why nix does not work here, whatever the flake is.
+type Trouble struct {
+	Why       string
+	Next      string // what to do about it
+	Permanent bool   // no re-run will clear it
 }
 
-// Next is what to do about it. The line to add comes last, so that it can be pasted.
-func (f FeatureOff) Next() string {
+func (t Trouble) Error() string { return t.Why }
+
+// featureOff is about an experimental feature nix needs for all of this. The line to
+// add comes last, so that it can be pasted.
+func featureOff(name string) Trouble {
 	file := "your nix.conf, usually ~/.config/nix/nix.conf"
 	if strings.Contains(os.Getenv("NIX_CONFIG"), "experimental-features") {
 		file = "$NIX_CONFIG, which wins over nix.conf" // and later lines win over earlier ones
 	}
-	add := "add this line at the end of " + file + ": extra-experimental-features = nix-command flakes"
-	if f == "flakes" { // nix reads the flake's own settings before it asks for this one
-		return "if the flake's nixConfig sets experimental-features, rename that to extra-experimental-features. Otherwise " + add
+	next := "add this line at the end of " + file + ": extra-experimental-features = nix-command flakes"
+	if name == "flakes" { // nix reads the flake's own settings before it asks for this one
+		next = "if the flake's nixConfig sets experimental-features, rename that to extra-experimental-features. Otherwise " + next
 	}
-	return add
+	return Trouble{Why: "nix's experimental feature '" + name + "' is switched off", Next: next, Permanent: true}
+}
+
+// misconfigured is about a nix that does not even show its configuration. It asks
+// nobody for that, so it will fail again, unless it was only short of processes.
+func misconfigured(why string, failed *exec.ExitError, args []string) Trouble {
+	if nixplan.NotStarted(string(failed.Stderr)) {
+		return Trouble{Why: why, Next: "re-run it. If that does not help, there may be too many processes, or not enough memory."}
+	}
+	next := "correct what nix complains about, in a nix.conf or in $NIX_CONFIG. To see the line: nix config show"
+	if len(args) > 0 {
+		next = "correct what nix complains about, in a nix.conf, in $NIX_CONFIG or in the arguments after --."
+	}
+	return Trouble{Why: why, Next: next, Permanent: true}
 }
 
 // ErrUnreadable is an answer in a form this program does not know.
@@ -92,6 +110,8 @@ var (
 	reStopped = regexp.MustCompile(`^(interrupted by (the )?user|interrupted daemon connection|\w+ of '[^']*' was interrupted)$`)
 	// Any other feature is one that only this flake wants.
 	reFeatureOff = regexp.MustCompile(`^experimental \w+ feature '(nix-command|flakes)' is disabled\b`)
+	// The store, or a cache like ssh://, is not there, refuses, or goes away meanwhile.
+	reNoStore = regexp.MustCompile(`^(?:cannot connect to socket at |could not connect to any lix socket |cannot open connection to remote store |failed to start SSH connection to |cannot connect to '|Nix daemon disconnected unexpectedly|(?:async )?stream ended|(?:reading from file|writing to file|(?:read|write) of [0-9]+ bytes|(?:read|write) failed): (?:Connection reset by peer|Broken pipe)$)`)
 )
 
 // command is a nix that is asked to stop when the context ends, so that it
@@ -132,20 +152,18 @@ func startedBy(pid int) (all []int) {
 }
 
 // readable is a command whose output is parsed. Some versions use colour even
-// into a pipe if FORCE_COLOR is set, and Lix has a setting for the format.
+// into a pipe if FORCE_COLOR is set, all put a log level before each line if
+// IN_SYSTEMD is, and Lix has a setting for the format. Git speaks many languages.
 func readable(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := command(ctx, dir, append(slices.Clone(args), "--log-format", "raw")...)
-	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	cmd.Env = append(os.Environ(), "NO_COLOR=1", "IN_SYSTEMD=", "LC_ALL=C")
 	return cmd
 }
 
 // outcome is what the error of a finished nix means. said is its stderr.
 func outcome(ctx context.Context, err error, said string) error {
 	exitErr, ran := err.(*exec.ExitError)
-	last := ""
-	if errs := reError.FindAllStringSubmatch(said, -1); len(errs) > 0 {
-		last = errs[len(errs)-1][1]
-	}
+	last := lastError(said)
 	switch off := reFeatureOff.FindStringSubmatch(last); {
 	case errors.Is(err, exec.ErrWaitDelay): // only something it started still has its stderr
 		return nil
@@ -156,7 +174,9 @@ func outcome(ctx context.Context, err error, said string) error {
 	case reStopped.MatchString(last):
 		err = ErrStopped
 	case off != nil:
-		return FeatureOff(off[1])
+		return featureOff(off[1])
+	case reNoStore.MatchString(last): // it may be restarting
+		return Trouble{Why: "nix cannot reach its store or a cache: " + last, Next: "re-run it. If that does not help, the nix daemon or that cache may not be running, or may not let this user in."}
 	default:
 		return err
 	}
@@ -165,6 +185,15 @@ func outcome(ctx context.Context, err error, said string) error {
 	case <-time.After(signalTime):
 	}
 	return err
+}
+
+// lastError is what nix ended with, "" if it does not say.
+func lastError(said string) string {
+	errs := reError.FindAllStringSubmatch(said, -1)
+	if len(errs) == 0 {
+		return ""
+	}
+	return nixconf.WithoutPasswords(errs[len(errs)-1][1])
 }
 
 // Crashed tells a nix that broke down from one that was stopped from outside. The
@@ -228,10 +257,40 @@ func Evaluate(ctx context.Context, opts DryRunOptions) (said string, exitCode in
 	return DryRunPlan(ctx, opts)
 }
 
+// Works finds out whether nix can do anything at all here. If not, a flake that failed
+// is not to blame.
+func Works(ctx context.Context, opts DryRunOptions) error {
+	args := settingsIn(opts.ExtraArgs)
+	for i, arg := range opts.ExtraArgs[:max(0, len(opts.ExtraArgs)-1)] {
+		if arg == "--store" {
+			args = append(args, opts.ExtraArgs[i:i+2]...)
+		}
+	}
+	settings := withCommand(args...)
+	// Its name is new each time, or nix would not have to write anything.
+	opts.expr = fmt.Sprintf(`derivation { name = "flake-gate-%d"; system = "x86_64-linux"; builder = "/bin/sh"; }`, time.Now().UnixNano())
+	opts.ExtraArgs = append(slices.Clone(settings), "--option", "substitute", "false") // no cache has a say in this
+	opts.AcceptFlakeConfig = false                                                     // it would need another feature
+	said, rc, err := DryRunPlan(ctx, opts)
+	if err != nil || rc == 0 {
+		return err
+	}
+	why := "nix fails without this flake too: " + cmp.Or(lastError(said), fmt.Sprintf("exit status %d", rc))
+	var failed *exec.ExitError
+	_, err = output(ctx, readable(ctx, opts.Dir, append([]string{"config", "show"}, settings...)...))
+	if errors.As(err, &failed) && !errors.Is(err, ErrStopped) {
+		return misconfigured(why, failed, args)
+	}
+	return Trouble{Why: why, Next: "re-run it. If that does not help, correct what nix complains about, or start the nix daemon."}
+}
+
 var started = time.Now()
 
 func dryRunArgs(opts DryRunOptions) []string {
 	args := []string{"build", opts.Toplevel, "--dry-run"}
+	if opts.expr != "" {
+		args = []string{"build", "--expr", opts.expr, "--dry-run"}
+	}
 	if opts.AcceptFlakeConfig {
 		args = append(args, "--accept-flake-config")
 	}
@@ -260,8 +319,8 @@ func dryRunArgs(opts DryRunOptions) []string {
 func saying(err error) error {
 	var failed *exec.ExitError
 	if errors.As(err, &failed) {
-		if errs := reError.FindAllStringSubmatch(string(failed.Stderr), -1); len(errs) > 0 {
-			return fmt.Errorf("%w, %s", err, nixconf.WithoutPasswords(errs[len(errs)-1][1]))
+		if last := lastError(string(failed.Stderr)); last != "" {
+			return fmt.Errorf("%w, %s", err, last)
 		}
 	}
 	return err
@@ -274,7 +333,13 @@ func saying(err error) error {
 // and argsCount says that they count even if the daemon does not trust this user.
 func ConfigSources(ctx context.Context, dir string, elsewhere bool, args []string, argsCount bool) (s nixconf.Sources, err error) {
 	args = settingsIn(args)
-	unknown := func(err error) error { return fmt.Errorf("cannot tell which caches nix uses: %w", saying(err)) }
+	unknown := func(err error) error {
+		why := fmt.Errorf("cannot tell which caches nix uses: %w", saying(err))
+		if failed := (*exec.ExitError)(nil); !errors.Is(err, ErrStopped) && errors.As(err, &failed) {
+			return misconfigured(why.Error(), failed, args)
+		}
+		return why
+	}
 	settings := func(args []string, env ...string) (lists nixconf.Settings, requireSigs bool, err error) {
 		var raw map[string]struct {
 			Value any `json:"value"`
@@ -488,11 +553,12 @@ func FlakeUpdate(ctx context.Context, dir, toplevel string, inputs []string, acc
 	cmd := readable(ctx, dir, args...)
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
-	_, _ = log.Write(out.Bytes()) // not meanwhile: a log that blocks or fails is not nix's fault
+	_, _ = io.WriteString(log, nixconf.WithoutPasswords(out.String())) // not meanwhile: a log that blocks or fails is not nix's fault
 	return out.String(), outcome(ctx, err, out.String())
 }
 
-// FlakeMetadata reports whether nix can read the flake of toplevel at all.
+// FlakeMetadata reports whether nix can read the flake of toplevel at all. The error is
+// a Trouble if nix cannot read any.
 func FlakeMetadata(ctx context.Context, dir, toplevel string, acceptFlakeConfig bool) error {
 	ref, _, _ := strings.Cut(toplevel, "#")
 	if ref == "" {
@@ -503,10 +569,15 @@ func FlakeMetadata(ctx context.Context, dir, toplevel string, acceptFlakeConfig 
 		args = append(args, "--accept-flake-config")
 	}
 	out, err := readable(ctx, dir, args...).CombinedOutput()
-	if err = outcome(ctx, err, string(out)); err != nil {
-		return fmt.Errorf("nix %s: %w\n%s", strings.Join(args, " "), err, bytes.TrimSpace(out))
+	if err = outcome(ctx, err, string(out)); err == nil {
+		return nil
 	}
-	return nil
+	if trouble := (Trouble{}); !errors.Is(err, ErrStopped) && !errors.As(err, &trouble) {
+		if err := Works(ctx, DryRunOptions{Dir: dir, AcceptFlakeConfig: acceptFlakeConfig}); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("nix %s: %w\n%s", strings.Join(args, " "), err, nixconf.WithoutPasswords(strings.TrimSpace(string(out))))
 }
 
 // BuildToplevel really builds the system, without leaving a result link.

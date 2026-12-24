@@ -120,12 +120,7 @@ func executeUpdate(ctx context.Context, a updateArgs, pol policy.Compiled) (int,
 	} {
 		os.Unsetenv(name)
 	}
-	// Children run in the scratch copy, where a relative TMPDIR is elsewhere.
-	if tmp := os.Getenv("TMPDIR"); tmp != "" {
-		if abs, err := filepath.Abs(tmp); err == nil {
-			os.Setenv("TMPDIR", abs)
-		}
-	}
+	fixTMPDIR()
 	if !a.CI {
 		borrowGitHubToken(ctx)
 	} else if err := checkWritable(a.Out, os.Getenv("GITHUB_OUTPUT")); err != nil {
@@ -339,10 +334,10 @@ func (c *candidate) readableOnceChanged(ctx context.Context, repo string) error 
 	if err := errors.Join(err, lock.Close()); err != nil {
 		return err
 	}
-	var off nixexec.FeatureOff
+	var trouble nixexec.Trouble
 	if err := nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig); errors.Is(err, nixexec.ErrStopped) {
 		return err
-	} else if err != nil && !errors.As(err, &off) { // the first update will say that
+	} else if err != nil && !errors.As(err, &trouble) { // the first update will say that
 		return fmt.Errorf("nix cannot read this flake with a changed flake.lock while a submodule is not checked out (%s) - run: %sgit submodule update --init --recursive\n%w", names, goTo(repo), err)
 	}
 	return c.Restore()
@@ -374,7 +369,11 @@ var (
 )
 
 func (c *candidate) Bump(ctx context.Context, inputs []string) error {
-	out, err := nixexec.FlakeUpdate(ctx, c.Dir, c.pol.Toplevel, inputs, c.pol.AcceptFlakeConfig, os.Stderr)
+	var out string
+	err := c.patience.retry(ctx, c.probe, func() (err error) {
+		out, err = nixexec.FlakeUpdate(ctx, c.Dir, c.pol.Toplevel, inputs, c.pol.AcceptFlakeConfig, os.Stderr)
+		return err
+	})
 	switch {
 	case rateLimit.MatchString(out):
 		return update.ErrRateLimited
@@ -391,7 +390,9 @@ func (c *candidate) Bump(ctx context.Context, inputs []string) error {
 // Readable fails if nix cannot make sense of the flake as it is, which no
 // input is to blame for.
 func (c *candidate) Readable(ctx context.Context) error {
-	return nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig)
+	return c.patience.retry(ctx, c.probe, func() error {
+		return nixexec.FlakeMetadata(ctx, c.Dir, c.pol.Toplevel, c.pol.AcceptFlakeConfig)
+	})
 }
 
 func (c *candidate) Judge(ctx context.Context, label string) (update.Judgement, error) {
@@ -462,7 +463,7 @@ func (c *candidate) gate(ctx context.Context, label string) update.Judgement {
 		j.Reason, j.Permanent, j.Log = res.Reason, res.Permanent, res.Stderr
 		// Whichever of its calls that was.
 		j.Killed = res.Killed != "" || res.CannotBuild || strings.Contains(res.Reason, nixexec.ErrStopped.Error())
-		if res.CannotBuild && !res.Permanent {
+		if !res.CannotBuild || !res.Permanent {
 			j.Next = res.Next
 		}
 		for _, h := range res.Health {

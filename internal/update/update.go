@@ -463,7 +463,7 @@ func (r *run) hold(name, reason string) error {
 // undecided is what to end with if err, which may be nil, says nothing about the
 // inputs. Both results are nil if it does.
 func (r *run) undecided(err error, when string) (*Judgement, error) {
-	var off nixexec.FeatureOff
+	var trouble nixexec.Trouble
 	switch {
 	case r.ctx.Err() != nil: // first, because it stops nix as well
 		return nil, r.ctx.Err()
@@ -471,8 +471,8 @@ func (r *run) undecided(err error, when string) (*Judgement, error) {
 		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "GitHub API rate-limited " + when}, nil
 	case errors.Is(err, nixexec.ErrStopped) && !nixexec.Crashed(err):
 		return &Judgement{Verdict: nixplan.CannotJudge, Reason: "nix was stopped " + when, Killed: true}, nil
-	case errors.As(err, &off):
-		return &Judgement{Verdict: nixplan.CannotJudge, Reason: off.Error(), Permanent: true, Next: off.Next()}, nil
+	case errors.As(err, &trouble):
+		return &Judgement{Verdict: nixplan.CannotJudge, Reason: trouble.Why, Permanent: trouble.Permanent, Next: trouble.Next}, nil
 	}
 	return nil, nil
 }

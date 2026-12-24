@@ -147,10 +147,19 @@ func Shown(sub string) string {
 	return scheme + "://" + rest[strings.LastIndexByte(rest, '@')+1:]
 }
 
-var password = regexp.MustCompile(`(://[^\s'"/@:]*):[^\s'"/@]*@`)
+var (
+	password = regexp.MustCompile(`(://[^\s'"/@:]*):[^\s'"/@]*@`)
+	// Nix quotes a line it cannot read, which may be one with access-tokens.
+	setting = regexp.MustCompile(` configuration line '.*' in `)
+	// It names the type of a token, and that is all of it if there is none.
+	gitlab = regexp.MustCompile(`(Unrecognized GitLab token type )\S+`)
+)
 
-// WithoutPasswords does the same for every address in a text.
-func WithoutPasswords(text string) string { return password.ReplaceAllString(text, "$1:xxxxx@") }
+// WithoutPasswords does the same for every address in a text, and for a setting.
+func WithoutPasswords(text string) string {
+	text = gitlab.ReplaceAllString(password.ReplaceAllString(text, "$1:xxxxx@"), "$1...")
+	return setting.ReplaceAllString(text, " configuration line '...' in ")
+}
 
 // SameCache compares two substituters without their options.
 func SameCache(a, b string) bool {

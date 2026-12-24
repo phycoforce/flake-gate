@@ -13,7 +13,9 @@ import (
 
 	"github.com/phycoforce/flake-gate/internal/cachetest"
 	"github.com/phycoforce/flake-gate/internal/gate"
+	"github.com/phycoforce/flake-gate/internal/nixexec"
 	"github.com/phycoforce/flake-gate/internal/policy"
+	"github.com/phycoforce/flake-gate/internal/probe"
 )
 
 // outage is a stub nix that plans one package and fails like a real one while
@@ -162,5 +164,19 @@ func TestPatience_LookingAgainIsWaitingToo(t *testing.T) {
 	}
 	if n := strings.Count(slurp(filepath.Join(dir, "log")), "x") / 2; n > 5 { // build and derivation show
 		t.Errorf("looked %d times in 0.3 s of waiting, at 0.1 s each", n)
+	}
+}
+
+// Nix may be slow to say that its daemon is away.
+func TestPatience_CallingNixAgainIsWaitingToo(t *testing.T) {
+	calls, away := 0, error(nixexec.Trouble{Why: "away"})
+	start := time.Now()
+	err := quick(100).retry(context.Background(), &probe.Client{}, func() error { calls++; time.Sleep(20 * time.Millisecond); return away })
+	if err != away || calls < 2 || time.Since(start) > time.Second {
+		t.Errorf("err %v after %d calls in %v", err, calls, time.Since(start))
+	}
+	calls = 0
+	if quick(100).retry(context.Background(), &probe.Client{}, func() error { calls++; return nixexec.Trouble{Permanent: true} }); calls != 1 {
+		t.Errorf("called %d times, though nothing will change", calls)
 	}
 }

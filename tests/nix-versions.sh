@@ -3,7 +3,7 @@
 # and `flake-gate update` on a flake that imports from a package. Then a local
 # update has to keep the user's access tokens, and neither a stopped Nix, nor a
 # killed build of an import, nor a machine that does not allow one, nor a feature
-# that is switched off is a verdict.
+# that is switched off, nor an outage, nor a Nix that does not work is a verdict.
 # Their plan and derivation formats differ; the answer must not.
 #
 # Usage: tests/nix-versions.sh <flake-gate binary>
@@ -106,14 +106,24 @@ cat >"$work/import/flake.nix" <<'EOF'
 {
   outputs = _:
     let sh = name: script: derivation { inherit name; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" script ]; };
-    in { x = sh "nixos-system-test" "echo ${toString (import (sh "test-import-1.0" "echo 1 >$out"))} >$out"; };
+    in rec { x = sh "nixos-system-test" "echo ${toString (import dep)} >$out"; dep = sh "test-import-1.0" "echo 1 >$out"; };
 }
 EOF
 echo test-import >"$work/import/flake-gate-baseline.txt"
 
+# A mistake that may also be in nix.conf, but here only the flake has it.
+mkdir "$work/mistake"
+echo '{ nixConfig.sandbox = "maybe"; outputs = _: { }; }' >"$work/mistake/flake.nix"
+echo '{"toplevel": "path:.#x", "acceptFlakeConfig": true}' >"$work/mistake/policy.json"
+
+# Nix takes no store below a symlink, so a TMPDIR like this one has to be resolved.
+mkdir "$work/real"
+ln -s real "$work/link"
+
 # Runs a command on a machine with user namespaces ("allowed"), with some that
 # Nix cannot use, as on Ubuntu ("unusable"), or without any ("none"). Nix does not
-# test for network namespaces ("no network") or terminals ("no terminals").
+# test for network namespaces ("no network") or terminals ("no terminals"). In an
+# "outage", no cache answers any more. Lix 2.95 only notices that if it knows them.
 namespaces() {
   local how="$1"
   shift
@@ -133,8 +143,30 @@ namespaces() {
     unshare --user --map-root-user --mount sh -c 'mount -t tmpfs none /dev/pts && exec unshare --user "$@"' sh \
       --map-user="$(id -u)" --map-group="$(id -g)" "$@"
     ;;
+  outage) # without any address, Nix knows that it is offline, and asks no cache
+    unshare --user --map-current-user --keep-caps --net sh -c 'ip address add 192.0.2.1/32 dev lo && ip link set lo up && exec "$@"' sh "$@"
+    ;;
   esac
 }
+
+# Runs a command as a root with build users, and fails if something is left where only
+# root can write. That takes no rights, only an entry in /etc/subuid.
+as_root() {
+  # shellcheck disable=SC2016 # the inner shell expands these
+  unshare --user --map-root-user --map-auto --mount --pid --fork --mount-proc bash -c '
+    set -e
+    mount -t devpts -o newinstance,ptmxmode=0666,mode=620 none /dev/pts
+    mount --bind /dev/pts/ptmx /dev/ptmx
+    mount -t tmpfs -o mode=755 none /var/lib
+    mount -t tmpfs -o mode=755 none /nix/var/nix
+    rc=0
+    "$@" || rc=$?
+    left="$(ls -A /var/lib)"
+    [ -z "$left" ] || { echo "left in /var/lib: $left"; rc=99; }
+    exit "$rc"' bash env -u TMPDIR HOME="$work/root" XDG_CACHE_HOME="$work/root" "$@"
+}
+# What is missing for that, "" if nothing. In CI, that is a failure.
+no_root="$( (getent group nixbld >/dev/null || echo "there is no group nixbld"; as_root true) 2>&1 || true)"
 
 # Runs a command without any setting but those in $USER_CONF.
 mkdir "$work/no-conf"
@@ -148,9 +180,9 @@ for spec in "${versions[@]}"; do
   nix="$(nix build "$spec^out" --no-link --print-out-paths --max-jobs 0)"
   version="$("$nix/bin/nix" --version | sed -n 1p)"
   rc=0
-  # CI often sets FORCE_COLOR, and Lix knows log-format. Either could hide what
-  # Nix says, and then nothing would check the signatures.
-  PATH="$nix/bin:$PATH" FORCE_COLOR=1 CLICOLOR_FORCE=1 NIX_CONFIG="log-format = internal-json" "$gate" check --cold --repo flake --policy flake/policy.json --json "$work/result.json" \
+  # CI often sets FORCE_COLOR, Lix knows log-format, and IN_SYSTEMD puts a level before
+  # each line. Any of them could hide what Nix says, its plan included.
+  PATH="$nix/bin:$PATH" FORCE_COLOR=1 CLICOLOR_FORCE=1 IN_SYSTEMD=1 NIX_CONFIG="log-format = internal-json" "$gate" check --cold --repo flake --policy flake/policy.json --json "$work/result.json" \
     >"$work/log" 2>&1 || rc=$?
   jq -S '{verdict, counts: (.counts | del(.fetched)), violations: [.violations[] | {pname, kind, system}], tolerated, trivial}' \
     "$work/result.json" >"$work/got.json" || true
@@ -218,13 +250,14 @@ for spec in "${versions[@]}"; do
   fi
 
   # Older versions would go on without a sandbox if they may.
-  for how in allowed unusable none "no network" "no terminals"; do
-    rc=0 want=2 says="is not allowed the namespaces it needs"
+  for how in allowed unusable none "no network" "no terminals" outage; do
+    rc=0 want=2 says="is not allowed the namespaces it needs" tmp="$work"
     case "$how" in
-    allowed) want=0 says="" ;;
+    allowed) want=0 says="" tmp="$work/link" ;;
     no\ *) says="could not start a process it needs to evaluate this flake" ;;
+    outage) says="nix failed on a network error, not on this lock" ;;
     esac
-    PATH="$nix/bin:$PATH" NIX_CONFIG="sandbox-fallback = true" namespaces "$how" \
+    PATH="$nix/bin:$PATH" TMPDIR="$tmp" NIX_CONFIG=$'sandbox-fallback = true\ndownload-attempts = 1' namespaces "$how" \
       "$gate" check --cold --repo "$work/import" --policy "$work/slow/policy.json" >"$work/log" 2>&1 || rc=$?
     if [ "$rc" -eq "$want" ] && grep -q "$says" "$work/log"; then
       echo "ok    $version, user namespaces: $how"
@@ -235,13 +268,63 @@ for spec in "${versions[@]}"; do
     fi
   done
 
+  # As root, Nix 2.30 and newer refuse to build below /tmp.
+  check=(check --cold --repo "$work/import" --policy "$work/slow/policy.json")
+  if [ -n "$no_root" ]; then
+    echo "$([ -n "${CI:-}" ] && echo FAIL || echo skip)  $version, as root: $no_root"
+    [ -z "${CI:-}" ] || failed=1
+  else
+    rc=0 tmp=0
+    PATH="$nix/bin:$PATH" as_root "$gate" "${check[@]}" >"$work/log" 2>&1 || rc=$?
+    PATH="$nix/bin:$PATH" as_root env TMPDIR=/tmp "$gate" "${check[@]}" >>"$work/log" 2>&1 || tmp=$?
+    if [ "$tmp" -eq 2 ] && grep -q "refuses to: Path .* is world-writable or a symlink" "$work/log"; then tmp=0; fi
+    if [ "$rc $tmp" = "0 0" ]; then
+      echo "ok    $version, as root"
+    else
+      echo "FAIL  $version, as root (exit $rc, in /tmp $tmp)"
+      tail -n 20 "$work/log"
+      failed=1
+    fi
+  fi
+
+  # The end of the package is missing in the only cache.
+  if [ ! -e "$work/cache" ]; then
+    "$nix/bin/nix" build --no-link "path:$work/import#dep" >"$work/log" 2>&1
+    "$nix/bin/nix" copy --to "file://$work/cache?compression=none" --no-check-sigs "path:$work/import#dep" >>"$work/log" 2>&1
+    truncate --size=-8 "$work/cache"/nar/*.nar
+  fi
+  rc=0
+  PATH="$nix/bin:$PATH" NIX_CONFIG="substituters = file://$work/cache?trusted=1" "$gate" "${check[@]}" >"$work/log" 2>&1 || rc=$?
+  if [ "$rc" -eq 2 ] && grep -q "a download that nix needs to evaluate this flake is damaged" "$work/log"; then
+    echo "ok    $version, damaged download"
+  else
+    echo "FAIL  $version, damaged download (exit $rc)"
+    tail -n 20 "$work/log"
+    failed=1
+  fi
+
+  # No daemon, or a mistake in nix.conf. The last one is in the flake's own settings.
+  daemon=0 config=0 update=0 flake=0
+  PATH="$nix/bin:$PATH" NIX_REMOTE=unix:///nowhere "$gate" check --repo "$work/import" --policy "$work/slow/policy.json" >"$work/log" 2>&1 || daemon=$?
+  PATH="$nix/bin:$PATH" NIX_CONFIG="sandbox = maybe" "$gate" "${check[@]}" >>"$work/log" 2>&1 || config=$?
+  PATH="$nix/bin:$PATH" NIX_CONFIG="sandbox = maybe" "$gate" update --repo "$work/flakes/system" \
+    --policy "$work/flakes/system/policy.json" >>"$work/log" 2>&1 || update=$?
+  PATH="$nix/bin:$PATH" "$gate" check --repo "$work/mistake" --policy "$work/mistake/policy.json" >>"$work/log" 2>&1 || flake=$?
+  if [ "$daemon $config $update $flake" = "2 2 2 1" ] && grep -q "nix cannot reach its store or a cache: " "$work/log" &&
+    [ "$(grep -c "nix fails without this flake too: option 'sandbox' has invalid value 'maybe'" "$work/log")" = 2 ]; then
+    echo "ok    $version, Nix does not work"
+  else
+    echo "FAIL  $version, Nix does not work (exit $daemon without a daemon, $config with a mistake in nix.conf, update $update, $flake with one in the flake)"
+    tail -n 40 "$work/log"
+    failed=1
+  fi
+
   # What the message suggests has to help, and so do the arguments Nix suggests.
-  import=(check --cold --repo "$work/import" --policy "$work/slow/policy.json")
   rc=0 suggested=0 arguments=0 update=0
-  without_features "$gate" "${import[@]}" >"$work/log" 2>&1 || rc=$?
+  without_features "$gate" "${check[@]}" >"$work/log" 2>&1 || rc=$?
   sed -n 's/.*add this line at the end of .*nix\.conf: //p' "$work/log" >"$work/suggested.conf"
-  USER_CONF="$work/suggested.conf" without_features "$gate" "${import[@]}" >>"$work/log" 2>&1 || suggested=$?
-  without_features "$gate" "${import[@]}" -- --extra-experimental-features "nix-command flakes" >>"$work/log" 2>&1 || arguments=$?
+  USER_CONF="$work/suggested.conf" without_features "$gate" "${check[@]}" >>"$work/log" 2>&1 || suggested=$?
+  without_features "$gate" "${check[@]}" -- --extra-experimental-features "nix-command flakes" >>"$work/log" 2>&1 || arguments=$?
   USER_CONF="$work/half.conf" without_features "$gate" update --repo "$work/flakes/system" \
     --policy "$work/flakes/system/policy.json" >>"$work/log" 2>&1 || update=$?
   if [ "$rc $suggested $arguments $update" = "2 0 0 2" ] && grep -q "feature 'nix-command' is switched off" "$work/log" &&
