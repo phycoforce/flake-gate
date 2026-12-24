@@ -97,8 +97,18 @@ Most wrong passes so far came from one of these.
 - A mistake in `nix.conf` and one in a flake's `nixConfig` get the same words, and a
   missing daemon gets many. So `Works` in `nixexec` lets Nix plan something else.
 - A download that breaks off is `HTTP error 200` to Nix, or a truncated archive. That
-  can be so every night, so it only holds the input, unlike an outage. In Lix 2.95,
-  an outage is only a warning before `some substitutes ... failed`.
+  can be so every night, so it only holds the input, unlike an outage of a cache. In
+  Lix 2.95, an outage is only a warning before `some substitutes ... failed`.
+- A server that is gone for good looks like an outage. If the current lock does
+  without it, `update` only holds the input that needs it, or it would stop every night.
+- Nix 2.33 and newer say that git failed, but not why. Git said that before, maybe
+  after a `\r` behind its progress. Its own lines start with `error: ` too.
+- A builder that downloads says in its log why it failed. Any other has no network, so
+  the same words in its log are the package's fault. Only the `.drv` tells them apart.
+- That a remote builder is offline only stands in a line above, `cannot build on`. The
+  error itself is about `max-jobs` or the system, and 2.33 does not even name `max-jobs`.
+- Nix reads no git repository of another user, not even as root. Lix does. Only the
+  path of the worktree counts in `safe.directory`, although Nix may name its `.git`.
 - `experimental-features` in a flake's `nixConfig` replaces the user's, and can
   switch `flakes` off in Nix, not in Lix. On the command line, a feature only
   counts for that one call.

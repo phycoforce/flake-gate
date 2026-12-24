@@ -748,6 +748,99 @@ func TestRun_AnUnfetchableInputDoesNotSpoilTheSearch(t *testing.T) {
 	}
 }
 
+// A server that is no cache gives no answer. If the current lock does without it, that is
+// about what is new, and holds only what needs it.
+func TestRun_AServerIsGone(t *testing.T) {
+	down := Judgement{Verdict: nixplan.CannotJudge, Reason: "down", NoSource: true}
+	for name, c := range map[string]struct {
+		current Judgement
+		want    string // "" for cannot judge
+		judged  int
+	}{
+		"only b needs it":                   {pass, "a=kept@new b=held(" + unreachable.Reason + ") c=kept@new", 5},
+		"the current lock needs it":         {down, "", 2},
+		"the current lock cannot be judged": {Judgement{Verdict: nixplan.CannotJudge, Permanent: true}, "", 2},
+		"the current lock cannot be built":  {Judgement{Verdict: nixplan.CannotJudge, Permanent: true, Killed: true}, "a=kept@new b=held(" + unreachable.Reason + ") c=kept@new", 5},
+		"the current lock is refused":       {Judgement{Verdict: nixplan.Violation, Reason: "x"}, "a=kept@new b=held(" + unreachable.Reason + ") c=kept@new", 5},
+	} {
+		f := newFake("a", "b", "c")
+		f.judge = func(label string, cand map[string]string) Judgement {
+			switch {
+			case label == CurrentLock:
+				if cand["b"] != "old" {
+					t.Errorf("%s: judged %v as the current lock", name, cand)
+				}
+				return c.current
+			case cand["b"] == "new":
+				return down
+			}
+			return pass
+		}
+		res, err := Run(context.Background(), f, []string{"a", "b", "c"}, quiet)
+		if err != nil || (res.CannotJudge != nil) != (c.want == "") || c.want != "" && outcome(res) != c.want {
+			t.Errorf("%s: got %s, %+v, %v", name, outcome(res), res.CannotJudge, err)
+		}
+		if res.CannotJudge != nil && res.CannotJudge.Reason != "down" {
+			t.Errorf("%s: %+v", name, res.CannotJudge)
+		}
+		if n := strings.Count(strings.Join(f.calls, "\n"), "judge "); n != c.judged {
+			t.Errorf("%s: judged %d times, want %d: %v", name, n, c.judged, f.calls)
+		}
+	}
+}
+
+// Another input is broken too, and nix finds that first. It may also need the server only
+// once another input was kept.
+func TestRun_AServerIsGoneAndMore(t *testing.T) {
+	down := Judgement{Verdict: nixplan.CannotJudge, Reason: "down", NoSource: true}
+	broken := Judgement{Verdict: nixplan.Violation, Reason: "broken"}
+	for name, c := range map[string]struct {
+		inputs, broken, down string
+		together             string // these only pass with each other
+		current              Judgement
+		want                 string
+		judged               int
+	}{
+		"a is broken":                {"abc", "a", "b", "", pass, "a=held(broken) b=held(" + unreachable.Reason + ") c=kept@new", 6},
+		"b is broken":                {"abc", "b", "c", "", pass, "a=kept@new b=held(broken) c=held(" + unreachable.Reason + ")", 4},
+		"all need it, or are broken": {"ab", "a", "b", "", down, "", 4},
+		"and it cannot be built":     {"ab", "", "ab", "", Judgement{Verdict: nixplan.CannotJudge, Killed: true}, "", 5},
+		"others only pass together":  {"abcde", "", "abc", "de", pass, "a=held(" + unreachable.Reason + ") b=held(" + unreachable.Reason + ") c=held(" + unreachable.Reason + ") d=kept@new e=kept@new", 9},
+	} {
+		inputs := strings.Split(c.inputs, "")
+		f := newFake(inputs...)
+		f.judge = func(label string, cand map[string]string) Judgement {
+			if label == CurrentLock {
+				return c.current
+			}
+			has := func(names string) (n int) {
+				for _, i := range strings.Split(names, "") {
+					if cand[i] == "new" {
+						n++
+					}
+				}
+				return n
+			}
+			switch {
+			case has(c.broken) > 0:
+				return broken
+			case has(c.down) > 0:
+				return down
+			case has(c.together) == 1:
+				return broken
+			}
+			return pass
+		}
+		res, err := Run(context.Background(), f, inputs, quiet)
+		if err != nil || (res.CannotJudge != nil) != (c.want == "") || c.want != "" && outcome(res) != c.want {
+			t.Errorf("%s: got %s, %+v, %v", name, outcome(res), res.CannotJudge, err)
+		}
+		if n := strings.Count(strings.Join(f.calls, "\n"), "judge "); n != c.judged {
+			t.Errorf("%s: judged %d times, want %d: %v", name, n, c.judged, f.calls)
+		}
+	}
+}
+
 func TestRun_AnOutageEndsTheSearch(t *testing.T) {
 	f := newFake("a", "b", "c")
 	f.judge = func(label string, cand map[string]string) Judgement {

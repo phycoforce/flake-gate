@@ -222,42 +222,66 @@ func TestCheckDegradedNetwork_BrokenDownload(t *testing.T) {
 	const gaveUp = before + "error: some substitutes for the outputs of derivation '/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-x.drv' failed (usually happens due to networking issues); try '--fallback' to build derivation from source \n"
 	const nar, narinfo = "unable to download 'http://h/nar/0.nar': ", "unable to download 'http://h/0.narinfo': "
 	for name, said := range map[string]string{
-		"nix 2.32, a git input":       before + "error: Failed to fetch git repository http://h/x.git : fatal: unable to access 'http://h/x.git/': Failed to connect to h port 80\n",
-		"nix 2.28, a git input":       "fatal: unable to access 'http://h/x.git/': Failed to connect to h port 80 after 0 ms: Could not connect to server\n" + before + "error: Cannot find Git revision '0123' in ref 'refs/heads/main' of repository 'http://h/x.git'! Please make sure\n",
-		"nix 2.32, through ssh":       before + "error: Failed to fetch git repository ssh://git@h/x.git : ssh: connect to host h port 22: Connection refused\n",
-		"nix 2.36, a git input":       before + "error: Failed to fetch git repository 'http://h/x.git'\n",
-		"nix 2.31, git says more":     before + "error: Failed to fetch git repository http://h/x.git : remote: Service is down for maintenance\n       fatal: unable to access 'http://h/x.git/': The requested URL returned error: 503\n",
-		"nix 2.31, ssh says more":     before + "error: Failed to fetch git repository ssh://git@h/x.git : Warning: Permanently added 'h' (ED25519) to the list of known hosts.\n       kex_exchange_identification: read: Connection reset by peer\n",
-		"lix, in the second request":  "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503\nfatal: expected flush after ref listing\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix, git://":                 "fatal: unable to connect to h:\nh[0: 192.0.2.1]: errno=Connection refused\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix, git:// to no host":      "fatal: unable to look up h (port 9418) (Name or service not known)\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix, a slow ssh server":      "Connection timed out during banner exchange\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix, a slow git server":      "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 408\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix, a busy git server":      "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 429\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix, a git input":            "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 503\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix, an input through ssh":   "ssh: Could not resolve hostname h: Name or service not known\nfatal: Could not read from remote repository.\n" + before + "error: program 'git' failed with exit code 128\n",
-		"lix 2.95 only warns":         "warning: " + narinfo + "Failed to connect to h port 80 after 0 ms: Could not connect to server (curl error code=7)\n" + gaveUp,
-		"lix 2.95, a server error":    "warning: error: " + narinfo + "HTTP error 500 (Internal Server Error)\n       ; retrying in 402 ms (attempt 1/2)\nwarning: " + narinfo + "HTTP error 500 (Internal Server Error)\n" + gaveUp,
-		"lix 2.95, for a build of it": "warning: " + narinfo + "HTTP error 503 (Service Unavailable)\n" + gaveUp + "error: 1 dependencies of derivation 'y' failed to build\n",
+		"nix 2.32, a git input":         before + "error: Failed to fetch git repository http://h/x.git : fatal: unable to access 'http://h/x.git/': Failed to connect to h port 80\n",
+		"nix 2.28, a git input":         "fatal: unable to access 'http://h/x.git/': Failed to connect to h port 80 after 0 ms: Could not connect to server\n" + before + "error: Cannot find Git revision '0123' in ref 'refs/heads/main' of repository 'http://h/x.git'! Please make sure\n",
+		"nix 2.32, through ssh":         before + "error: Failed to fetch git repository ssh://git@h/x.git : ssh: connect to host h port 22: Connection refused\n",
+		"nix 2.36, a git input":         "fatal: unable to access 'http://h/x.git/': The requested URL returned error: 503\n" + before + "error: Failed to fetch git repository 'http://h/x.git'\n",
+		"nix 2.36, after its start":     "remote: Counting objects: 10% (1/10)        \rerror: RPC failed; HTTP 504 curl 22 The requested URL returned error: 504\n" + before + "error: Failed to fetch git repository 'http://h/x.git'\n",
+		"nix 2.36, through ssh":         "ssh: connect to host h port 22: Connection refused\r\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n" + before + "error: Failed to fetch git repository 'ssh://git@h/x.git'\n",
+		"git 2.54, too many requests":   "fatal: rate limited by 'https://h/x.git/', please try again later\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix, git-lfs":                  before + "error: unable to upload 'https://h/x.git/info/lfs/objects/batch': HTTP error 503\n",
+		"lix, an ssh server hangs up":   "Connection closed by 192.0.2.1 port 22\nfatal: Could not read from remote repository.\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, git:// hangs up":          "fatal: read error: Connection reset by peer\n" + before + "error: program 'git' failed with exit code 128\n",
+		"nix 2.28, git server hangs up": "error: RPC failed; curl 56 Recv failure: Connection reset by peer\nfatal: expected 'packfile'\n" + before + "error: Cannot find Git revision '0123' in ref 'main' of repository 'http://h/x.git'! Please make sure\n",
+		"nix 2.36, git server hangs up": "error: RPC failed; curl 52 Empty reply from server\nfatal: expected 'packfile'\n" + before + "error: Failed to fetch git repository 'http://h/x.git'\n",
+		"nix 2.31, git says more":       before + "error: Failed to fetch git repository http://h/x.git : remote: Service is down for maintenance\n       fatal: unable to access 'http://h/x.git/': The requested URL returned error: 503\n",
+		"nix 2.31, ssh says more":       before + "error: Failed to fetch git repository ssh://git@h/x.git : Warning: Permanently added 'h' (ED25519) to the list of known hosts.\n       kex_exchange_identification: read: Connection reset by peer\n",
+		"lix, in the second request":    "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503\nfatal: expected flush after ref listing\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, git://":                   "fatal: unable to connect to h:\nh[0: 192.0.2.1]: errno=Connection refused\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, git:// to no host":        "fatal: unable to look up h (port 9418) (Name or service not known)\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a slow ssh server":        "Connection timed out during banner exchange\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a slow git server":        "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 408\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a busy git server":        "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 429\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a git input":              "fatal: unable to access 'https://h/x.git/': The requested URL returned error: 503\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, an input through ssh":     "ssh: Could not resolve hostname h: Name or service not known\nfatal: Could not read from remote repository.\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix 2.95 only warns":           "warning: " + narinfo + "Failed to connect to h port 80 after 0 ms: Could not connect to server (curl error code=7)\n" + gaveUp,
+		"lix 2.95, a server error":      "warning: error: " + narinfo + "HTTP error 500 (Internal Server Error)\n       ; retrying in 402 ms (attempt 1/2)\nwarning: " + narinfo + "HTTP error 500 (Internal Server Error)\n" + gaveUp,
+		"lix 2.95, for a build of it":   "warning: " + narinfo + "HTTP error 503 (Service Unavailable)\n" + gaveUp + "error: 1 dependencies of derivation 'y' failed to build\n",
 	} {
 		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || r.Damaged || r.Reason != "nix failed on a network error, not on this lock" || len(r.Evidence) == 0 {
 			t.Errorf("%s: got %+v", name, r)
 		}
 	}
 	for name, said := range map[string]string{
-		"nix, not complete":     "error: NAR for '/nix/store/x' fetched from 'http://h' is incomplete\n" + gaveUp,
-		"no archive":            "error: bad archive: input doesn't look like a Nix archive\n" + gaveUp,
-		"one of several":        "error:\n       ● " + strings.TrimPrefix(gaveUp, before),
-		"for a build of it":     gaveUp + "error: Cannot build '/nix/store/y.drv'.\n       Reason: 1 dependency failed.\n",
-		"nix, in the middle":    "error: " + nar + "HTTP error 200 (curl error: Failure when receiving data from the peer)\n" + gaveUp,
-		"lix, in the middle":    "error: " + nar + "HTTP error 200 (OK) (curl error code=56: Recv failure: Connection reset by peer)\n" + gaveUp,
-		"input, to a dead host": before + "error: Failed to open archive (Source threw exception: error: unable to download 'http://h/x.tar.gz': HTTP error 302 (curl error: Could not connect to server))\n",
-		"another cache is dead": "warning: unable to download 'http://dead/nix-cache-info': Could not connect to server (7) Failed to connect\nerror: NAR for '/nix/store/x' fetched from 'http://h' is incomplete\n" + gaveUp,
-		"a maintenance page":    before + "error: NAR info file '0.narinfo' is corrupt: expecting ':' at line 1\n",
-		"input, a short one":    before + "error: Failed to open archive (truncated gzip input)\n",
-		"input, nix 2.28":       before + "error: cannot read file 'src/big' from tarball\n",
-		"input, nix":            before + "error: cannot read file from tarball: Truncated tar archive detected while reading data\n",
-		"input, lix":            before + "error: failed to extract archive (Truncated tar archive detected while reading data)\n",
+		"nix 2.36, git stops halfway":      "Receiving objects:  43% (43/100)\rerror: RPC failed; curl 18 end of response with 9 bytes missing\nerror: 9 bytes of body are still expected\nfatal: early EOF\n" + before + "error: Failed to fetch git repository 'http://h/x.git'\n",
+		"nix 2.31, git stops halfway":      before + "error: Failed to fetch git repository http://h/x.git : error: RPC failed; curl 18 end of response with 9 bytes missing\n       error: 9 bytes of body are still expected\n       fatal: early EOF\n       \n",
+		"nix 2.28, half a commit":          "fetch-pack: unexpected disconnect while reading sideband packet\n" + before + "error: looking up file '«git+http://h/x.git»/f': object not found - no match for id (0123)\n",
+		"lix, git stops halfway":           "fetch-pack: unexpected disconnect while reading sideband packet\nfatal: early EOF\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, git is killed":               before + "error: program 'git' failed due to signal 9 (Killed)\n",
+		"nix 2.36, git is silent":          before + "error: Failed to fetch git repository 'http://h/x.git'\n",
+		"nix 2.31, git is silent":          before + "error: Failed to fetch git repository http://h/x.git : \n",
+		"nix 2.36, an unknown host key":    "Host key verification failed.\nfatal: Could not read from remote repository.\n" + before + "error: Failed to fetch git repository 'ssh://git@h/x.git'\n",
+		"lix, an unknown host key":         "Host key verification failed.\r\nfatal: Could not read from remote repository.\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a git without https":         "git: 'remote-https' is not a git command. See 'git --help'.\nfatal: remote helper 'https' aborted session\n" + before + "error: program 'git' failed with exit code 128\n",
+		"nix 2.36, a git without https":    "git: 'remote-https' is not a git command. See 'git --help'.\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"lix, no ssh":                      "error: cannot run ssh: No such file or directory\nfatal: unable to fork\n" + before + "error: program 'git' failed with exit code 128\n",
+		"lix, a bad start of a pack":       "fatal: protocol error: bad pack header\n" + before + "error: program 'git' failed with exit code 128\n",
+		"nix 2.36, half of it is kept":     before + "error: looking up file '«git+http://h/x.git»/f': object not found - no match for id (0123)\n",
+		"lix 2.96, a tree":                 "error:\n        ● fetching any of the URLs has failed\n        │\n        ● error: unable to download 'http://h/x.tar.gz': HTTP error 200 (OK) (curl error code=18: end of response with 9 bytes missing)\n",
+		"nix 2.36, git cannot read a file": "fatal: unable to access '/root/.config/git/config': Permission denied\n" + before + "error: Failed to fetch git repository 'http://h/x.git'\n",
+		"nix, not complete":                "error: NAR for '/nix/store/x' fetched from 'http://h' is incomplete\n" + gaveUp,
+		"no archive":                       "error: bad archive: input doesn't look like a Nix archive\n" + gaveUp,
+		"one of several":                   "error:\n       ● " + strings.TrimPrefix(gaveUp, before),
+		"for a build of it":                gaveUp + "error: Cannot build '/nix/store/y.drv'.\n       Reason: 1 dependency failed.\n",
+		"nix, in the middle":               "error: " + nar + "HTTP error 200 (curl error: Failure when receiving data from the peer)\n" + gaveUp,
+		"lix, in the middle":               "error: " + nar + "HTTP error 200 (OK) (curl error code=56: Recv failure: Connection reset by peer)\n" + gaveUp,
+		"input, to a dead host":            before + "error: Failed to open archive (Source threw exception: error: unable to download 'http://h/x.tar.gz': HTTP error 302 (curl error: Could not connect to server))\n",
+		"another cache is dead":            "warning: unable to download 'http://dead/nix-cache-info': Could not connect to server (7) Failed to connect\nerror: NAR for '/nix/store/x' fetched from 'http://h' is incomplete\n" + gaveUp,
+		"a maintenance page":               before + "error: NAR info file '0.narinfo' is corrupt: expecting ':' at line 1\n",
+		"input, a short one":               before + "error: Failed to open archive (truncated gzip input)\n",
+		"input, nix 2.28":                  before + "error: cannot read file 'src/big' from tarball\n",
+		"input, nix":                       before + "error: cannot read file from tarball: Truncated tar archive detected while reading data\n",
+		"input, lix":                       before + "error: failed to extract archive (Truncated tar archive detected while reading data)\n",
 	} {
 		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || !r.Damaged || r.Incomplete {
 			t.Errorf("%s: got %+v", name, r)
@@ -268,6 +292,27 @@ func TestCheckDegradedNetwork_BrokenDownload(t *testing.T) {
 		"another cache has it, and it is broken":   "error: " + nar + "HTTP error 200 (curl error: Failure when receiving data from the peer)\n" + before + "error: broken\n",
 		"it is built instead, and it is broken":    "error: NAR info file '0.narinfo' is corrupt: expecting ':' at line 1\n" + before + "error: broken\n",
 		"nix 2.32, the repository is gone":         before + "error: Failed to fetch git repository http://h/x.git : fatal: repository 'http://h/x.git/' not found\n",
+		"nix 2.36, the repository is gone":         "remote: Repository not found.\nfatal: repository 'https://h/x.git/' not found\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36, it is gone, through ssh":        "ERROR: Repository not found.\nfatal: Could not read from remote repository.\n" + before + "error: Failed to fetch git repository 'ssh://git@h/x.git'\n",
+		"nix 2.36, it is gone from gitlab":         "remote: \nremote: ERROR: The project you were looking for could not be found or you don't have permission to view it.\n" + before + "error: Failed to fetch git repository 'ssh://git@h/x.git'\n",
+		"nix 2.36, it is private":                  "fatal: could not read Username for 'https://h': terminal prompts disabled\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36, the wrong password":             "remote: Invalid username or token.\nfatal: Authentication failed for 'https://h/x.git/'\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36, ssh wants a key":                "git@h: Permission denied (publickey).\r\nfatal: Could not read from remote repository.\n" + before + "error: Failed to fetch git repository 'ssh://git@h/x.git'\n",
+		"nix 2.36, the commit is gone":             "fatal: remote error: upload-pack: not our ref 0123\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36, an old server says that":        "error: Server does not allow request for unadvertised object 0123\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36, the branch is gone":             "fatal: couldn't find remote ref refs/heads/x\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36, git:// does not have it":        "fatal: remote error: access denied or repository not exported: /x\n" + before + "error: Failed to fetch git repository 'git://h/x'\n",
+		"nix 2.36, there is no such directory":     "fatal: '/x.git' does not appear to be a git repository\n" + before + "error: Failed to fetch git repository 'ssh://git@h/x.git'\n",
+		"nix 2.36, git may not go there":           "fatal: transport 'file' not allowed\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36, a mistyped address":             "git: 'remote-htps' is not a git command. See 'git --help'.\nfatal: remote helper 'htps' aborted session\n" + before + "error: Failed to fetch git repository 'htps://h/x.git'\n",
+		"nix 2.31, a mistyped address":             before + "error: Failed to fetch git repository htps://h/x.git : git: 'remote-htps' is not a git command. See 'git --help'.\n       fatal: remote helper 'htps' aborted session\n",
+		"nix, no such protocol":                    before + "error: unable to download 'mirror://gnu/x': Unsupported protocol (1) Protocol \"mirror\" not supported\n",
+		"nix, no address":                          before + "error: unable to download 'http://a b/x': URL using bad/illegal format or missing URL (3) URL rejected: Bad hostname\n",
+		"lix, no such file":                        before + "error: unable to download 'file:///x': Couldn't read a file:// file (curl error code=37)\n",
+		"nix 2.36, git is refused later":           "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: expected 'packfile'\n" + before + "error: Failed to fetch git repository 'https://h/x.git'\n",
+		"nix 2.36 goes on, and it is broken":       "fatal: unable to access 'http://h/x.git/': Could not resolve host: h\nerror: Failed to fetch git repository 'http://h/x.git'\nwarning: could not update local clone\n" + before + "error: broken\n",
+		"nix 2.31 goes on, and it is broken":       "error: Failed to fetch git repository http://h/x.git : fatal: early EOF\n       \nwarning: could not update local clone\n" + before + "error: broken\n",
+		"lix, a mistake in the flake":              "fatal: Needed a single revision\n" + before + "error: program 'git' failed with exit code 128\n",
 		"nix 2.32, ssh wants a key":                before + "error: Failed to fetch git repository ssh://git@h/x.git : git@h: Permission denied (publickey).\n",
 		"nix 2.32, git is refused":                 before + "error: Failed to fetch git repository http://h/x.git : fatal: unable to access 'http://h/x.git/': The requested URL returned error: 403\n",
 		"nix 2.32 goes on, and it is broken":       "error: Failed to fetch git repository http://h/x.git : fatal: unable to access 'http://h/x.git/': Could not resolve host: h\nwarning: could not update local clone\n" + before + "error: broken\n",
@@ -282,6 +327,85 @@ func TestCheckDegradedNetwork_BrokenDownload(t *testing.T) {
 		if r := CheckDegradedNetwork(said, 1); r.CannotJudge {
 			t.Errorf("%s: got %+v, though the flake is to blame", name, r)
 		}
+	}
+}
+
+// Whether only sources are missing. The new version of one input may need a server that
+// is gone for good, but a cache is there for all of them.
+func TestCheckDegradedNetwork_OnlySources(t *testing.T) {
+	const git = "fatal: unable to access 'https://h/x.git/': Could not resolve host: h\nerror: Failed to fetch git repository 'https://h/x.git'\n"
+	for said, want := range map[string]bool{
+		"error: unable to download 'https://h/x.tar.gz': HTTP error 503\n": true,
+		git: true,
+		"error: unable to download 'https://h/nix-cache-info': HTTP error 503\n":                                                        false,
+		"error: unable to download 'https://h/0.narinfo': HTTP error 503\n":                                                             false,
+		"error: unable to download 'https://h/0.narinfo?x=1': HTTP error 503\n":                                                         false,
+		"error: unable to download 'https://h/nar/0.nar.xz': HTTP error 503\n":                                                          false,
+		"error: unable to download 'https://h/0.nar.zst': HTTP error 503\n":                                                             false,
+		"error: unable to download 'https://h/0.narinfo': HTTP error 503\n" + git:                                                       false,
+		"error: API rate limit exceeded for 192.0.2.1\n":                                                                                false,
+		"warning: unable to download 'https://h/x': HTTP error 503\nerror: some substitutes for the outputs of derivation 'x' failed\n": false,
+	} {
+		if r := CheckDegradedNetwork(said, 1); !r.CannotJudge || r.Damaged || r.OnlySources != want {
+			t.Errorf("%s got %+v, want %v", said, r, want)
+		}
+	}
+}
+
+// A builder that may use the network says in its log why it got nothing.
+func TestCheckFetchers(t *testing.T) {
+	const drv, tool = "/nix/store/n74d4i153bzfbsix6n771vgb1y8k82gn-x.nix.drv", "/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-test-tool-1.0.drv"
+	failed := func(drv string, log ...string) string {
+		return "error: Cannot build '" + drv + "'.\n       Reason: builder failed with exit code 1.\n       Output paths:\n         /nix/store/x\n       Last 9 log lines:\n       > " + strings.Join(log, "\n       > ") + "\n       For full logs, run:\n         nix log " + drv + "\n"
+	}
+	const gaveUp = "error: cannot download x.nix from any mirror"
+	const curl503 = "curl: (22) The requested URL returned error: 503"
+	outage, damaged, neither := NetworkCheckResult{CannotJudge: true, OnlySources: true}, NetworkCheckResult{CannotJudge: true, Damaged: true}, NetworkCheckResult{}
+	for name, c := range map[string]struct {
+		said     string
+		want     NetworkCheckResult
+		evidence string
+	}{
+		"nix":                                  {failed(drv, "error:", "       … writing file '/nix/store/x'", "", "       error: unable to download 'http://h/x.nix': HTTP error 503", "", "       response body:", "", "       nope"), outage, "error: unable to download 'http://h/x.nix': HTTP error 503"},
+		"nix 2.28":                             {"error: builder for '" + drv + "' failed with exit code 1;\n       last 1 log lines:\n       > error: unable to download 'http://h/x.nix': Could not resolve hostname (6) Could not resolve host: h\n", outage, "error: unable to download 'http://h/x.nix': Could not resolve hostname (6) Could not resolve host: h"},
+		"nix, needed by another":               {failed(drv, "error: unable to download 'http://h/x.nix': HTTP error 503") + "error:\n       error: Cannot build '" + tool + "'.\n       Reason: 1 dependency failed.\n", outage, ""},
+		"nixpkgs":                              {failed(drv, "trying http://h/x.nix", curl503, "Warning: Problem", curl503, gaveUp), outage, "trying http://h/x.nix: " + curl503},
+		"nixpkgs, without the network":         {failed(drv, "trying http://h/x.nix", "curl: (6) Could not resolve host: h", gaveUp), outage, "trying http://h/x.nix: curl: (6) Could not resolve host: h"},
+		"nixpkgs, the first is gone":           {failed(drv, "trying http://a/x.nix", "curl: (22) The requested URL returned error: 404", "trying http://b/x.nix", curl503, gaveUp), outage, "trying http://b/x.nix: " + curl503},
+		"nixpkgs, with git":                    {failed(drv, "fatal: unable to access 'http://h/x.git/': The requested URL returned error: 503", "Unable to checkout 0123 from http://h/x.git."), outage, "fatal: unable to access 'http://h/x.git/': The requested URL returned error: 503"},
+		"broken off":                           {failed(drv, "error: unable to download 'http://h/x.nix': HTTP error 200 (curl error: Transferred a partial file)"), damaged, ""},
+		"nixpkgs, broken off":                  {failed(drv, "curl: (18) end of response with 9 bytes missing", gaveUp), damaged, ""},
+		"gone":                                 {failed(drv, "error: unable to download 'http://h/x.nix': HTTP error 404"), neither, ""},
+		"nixpkgs, gone":                        {failed(drv, curl503, "trying http://b/x.nix", "curl: (22) The requested URL returned error: 404", gaveUp), neither, ""},
+		"nixpkgs, gone from git":               {failed(drv, "fatal: repository 'http://h/x.git/' not found", "Unable to checkout 0123 from http://h/x.git."), neither, ""},
+		"nixpkgs, git may not":                 {failed(drv, "fatal: unable to access 'http://h/x.git/': The requested URL returned error: 403", "Unable to checkout 0123 from http://h/x.git."), neither, ""},
+		"nixpkgs, a submodule is down":         {failed(drv, "fatal: unable to access 'http://h/s.git/': The requested URL returned error: 503", "Failed to clone 's' a second time, aborting"), outage, ""},
+		"nixpkgs, it came back, but is broken": {failed(drv, "trying http://h/x.zip", curl503, "Warning: Problem", "error: zip file must contain a single file or directory."), neither, ""},
+		"nixpkgs, git shows its progress":      {failed(drv, "Receiving objects:  43%\rerror: RPC failed; curl 56 Recv failure: Connection reset by peer", "Unable to checkout 0123 from http://h/x.git."), outage, ""},
+		"no such protocol":                     {failed(drv, "curl: (1) Protocol \"mirror\" not supported"), neither, ""},
+		"nixpkgs, then no such protocol":       {failed(drv, curl503, "trying x://b/x.nix", "curl: (1) Protocol \"x\" not supported", gaveUp), neither, ""},
+		"after a trace":                        {"building '" + tool + "'...\ntrace: it says\n> broken\n" + failed(drv, curl503, gaveUp), outage, ""},
+		"another one is broken":                {failed(drv, curl503, gaveUp) + failed(tool, "broken"), neither, ""},
+		"it says nothing":                      {failed(drv, ""), neither, ""},
+		"not in a log":                         {curl503 + "\n" + failed(drv, "broken"), neither, ""},
+		"no build failed":                      {"error: broken\n", neither, ""},
+	} {
+		var logs []string
+		for _, log := range FailedBuilds(c.said) {
+			logs = append(logs, log)
+		}
+		r := CheckFetchers(logs)
+		if r.CannotJudge != c.want.CannotJudge || r.OnlySources != c.want.OnlySources || r.Damaged != c.want.Damaged || c.evidence != "" && !slices.Equal(r.Evidence, []string{c.evidence}) {
+			t.Errorf("%s: got %+v", name, r)
+		}
+	}
+	for _, logs := range [][]string{{curl503 + "\n" + gaveUp, "curl: (18) end\n" + gaveUp}, {"curl: (18) end\n" + gaveUp, curl503 + "\n" + gaveUp}} { // that is worth waiting for
+		if r := CheckFetchers(logs); !r.OnlySources || r.Damaged {
+			t.Errorf("%q: got %+v", logs, r)
+		}
+	}
+	if got := FailedBuilds(failed(drv, "a", "b") + failed(tool, "c")); len(got) != 2 || got[drv] != "a\nb\n" || got[tool] != "c\n" {
+		t.Errorf("got %q", got)
 	}
 }
 
@@ -370,7 +494,6 @@ func TestCheckDegradedNetwork_KilledBuild(t *testing.T) {
 		"in its own log":                     before + "       error: Cannot build '" + slow + "'.\n       Reason: timed out after 2 seconds.\n" + "       Last 2 log lines:\n       > error: builder for 'x' failed due to signal 9 (Killed)\n       > Reason: builder failed due to signal 9 (Killed).\n",
 		"nix goes on, and another one fails": before + reason("due to signal 9 (Killed)") + "error: Cannot build '" + tool + "'.\n       Reason: builder failed with exit code 1.\n",
 		"another one failed before":          "error: builder for '" + tool + "' failed with exit code 1\n" + before + reason("due to signal 9 (Killed)"),
-		"lix, a git that was killed":         before + "       error: program 'git' failed due to signal 9 (Killed)\n",
 		"in a trace":                         "trace: builder for '" + slow + "' failed due to signal 9 (Killed)\nerror: broken\n",
 	} {
 		if r := CheckDegradedNetwork(said, 1); r.CannotJudge || r.Killed != "" {
@@ -429,6 +552,7 @@ func TestCheckDegradedNetwork_NotStarted(t *testing.T) {
 		"error:\n       ● error: cannot set host name: Operation not permitted\n":                           true,
 		before + "error: unsharing mount namespace: Operation not permitted\n":                              true,
 		before + "error: helper check-namespace-support failed: child died with signal 31\n":                true,
+		before + "error: helper run-build-hook failed: exec failed\n":                                       false,
 		before + "error: failed to run vfork child: failed due to signal 31 (Bad system call)\n":            true,
 		before + "error: failed to run vfork child: failed due to signal 9 (Killed)\n":                      false,
 		before + "error: unsharing cgroup namespace: Operation not permitted\n":                             true,
@@ -460,6 +584,10 @@ func TestCheckDegradedNetwork_NotStarted(t *testing.T) {
 		before + "error: Path /tmp/a b/nix/var/nix/builds or a parent directory is world-writable or a symlink. That's not allowed for security.\n":                                "build-dir",
 		"error: build of '/nix/store/x.drv' on 'ssh-ng://h' failed: error: Path \"/tmp\" is world-writable or a symlink. That's not\nerror: Cannot build 'x'.\n":                   "build-dir",
 		before + "error: the group 'nixbld' specified in 'build-users-group' does not exist\n":                                                                                     "build-users-group",
+		"error: bad machine specification: store URL was not found\n" + before + "error: unexpected EOF reading a line\n":                                                          "builders",
+		before + "error: ● FormatError: error: bad machine specification: store URL was not found\n":                                                                               "builders",
+		before + "error: invalid Machines TOML syntax:\n":                                                                                                                          "builders",
+		"error:\n        ● UsageError: error: speed factor must be >= 0\n        ╰ builders setting: @/x.toml\n":                                                                   "builders",
 		before + "error: the build users group 'nixbld' has no members\n":                                                                                                          "build-users-group",
 		before + "error: the user 'nixbld1' in the group 'nixbld' does not exist\nerror: 1 dependencies of derivation '/nix/store/x.drv' failed to build\n":                        "build-users-group",
 		"trace: error: Path \"/tmp\" is world-writable or a symlink\nerror: broken\n":                                                                                              "",
@@ -467,6 +595,74 @@ func TestCheckDegradedNetwork_NotStarted(t *testing.T) {
 	} {
 		if r := CheckDegradedNetwork(said, 1); r.Setting != setting || r.CannotJudge != (setting != "") || r.Forbidden != r.CannotJudge {
 			t.Errorf("%s got %+v, want %q", said, r, setting)
+		}
+	}
+	// No machine may build it, for now if a remote builder did not answer.
+	const none = "Failed to find a machine for remote build!\nderivation: x.drv\n"
+	const away = "cannot build on 'ssh://h': error: failed to start SSH connection to 'h': ssh: connect to host h port 22: Connection refused\n"
+	const mismatch = "error: Cannot build '/nix/store/x.drv'.\n       Reason: platform mismatch\n       Required system: 'aarch64-linux'\n       Current system: 'x86_64-linux'\n"
+	for said, want := range map[string]string{
+		"error:\n       … while calling the 'import' builtin\n\n       error:\n                           Unable to start any build;\n                           either increase '--max-jobs' or enable remote builds.\n": "Unable to start any build",
+		"error: build of '/nix/store/x.drv' on 'ssh-ng://h' failed: error: Unable to start any build; either increase '--max-jobs'\n" + before + "error: Cannot build 'x'.\n":                                             "Unable to start any build",
+		before + "error: Unable to start any build; remote machines may not have all required system features.\n":                                                                                                         "Unable to start any build",
+		before + "error: unable to start any build; either set '--max-jobs' to a non-zero value or enable remote builds.\n":                                                                                               "unable to start any build",
+		before + "error: Cannot build '/nix/store/x.drv'.\n       Reason: local builds are disabled (max-jobs = 0)\n       Hint: set 'max-jobs'\n":                                                                        "local builds are disabled",
+		before + "error: Cannot build '/nix/store/x.drv'.\n       Reason: required system or feature not available\n       Required system: 'aarch64-linux' with features {}\n":                                           "required system or feature not available",
+		before + "error: Cannot build '/nix/store/x.drv'.\n       Reason: missing system features\n       Required features: {kvm}\n":                                                                                     "missing system features",
+		before + "error: a 'aarch64-linux' with features {} is required to build '/nix/store/x.drv', but I am a 'x86_64-linux' with features {kvm}\n":                                                                     "a 'aarch64-linux' with features {} is required",
+		mismatch + before + "error: Cannot build '/nix/store/y.drv'.\n       Reason: 1 dependency failed.\n":                                                                                                              "platform mismatch",
+		"error: build of '/nix/store/x.drv' on 'ssh-ng://h' failed: " + strings.TrimPrefix(mismatch, "error: "):                                                                                                           "platform mismatch",
+	} {
+		for _, offline := range []string{"", away + none} {
+			if r := CheckDegradedNetwork(offline+said, 1); !r.CannotJudge || r.Setting != "max-jobs" || r.NotStarted != want || r.Forbidden != (offline == "") {
+				t.Errorf("%s got %+v, want %q", offline+said, r, want)
+			}
+		}
+	}
+	// With keep-going, it builds on, and another package may be broken by itself.
+	const byItself = "error: Cannot build '/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-y.drv'.\n       Reason: builder failed with exit code 1.\n"
+	const hooked = "error: program '/etc/nix/hook' failed with exit code 1\n"
+	for said, judged := range map[string]bool{mismatch + byItself: true, hooked + byItself: true, mismatch: false, hooked: false,
+		"error: build of '/nix/store/ypzfm54ak0fg66apid1p5b5rsm9qcx6i-y.drv' on 'ssh-ng://h' failed: " + strings.TrimPrefix(mismatch, "error: ") + byItself: false,
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.CannotJudge == judged {
+			t.Errorf("%s got %+v", said, r)
+		}
+	}
+	// It does not take an offline builder for a dead daemon, nor blame it for what is broken.
+	const lix = "cannot build on 'ssh-ng://h': error: cannot open connection to remote store 'ssh-ng://h': error: Nix daemon disconnected unexpectedly (maybe it crashed?)\n"
+	if r := CheckDegradedNetwork(lix+before+"error: unable to start any build; remote machines may not have all required system features.\n", 1); r.DaemonDied || r.Setting != "max-jobs" || r.Forbidden {
+		t.Errorf("lix 2.93, a builder is offline: got %+v", r)
+	}
+	if r := CheckDegradedNetwork(lix+before+"error: broken\n", 1); r.CannotJudge {
+		t.Errorf("built here instead, and it is broken: got %+v", r)
+	}
+	// A hook, which has a path, unlike git.
+	for said, hook := range map[string]string{
+		before + "error: program '/etc/nix/hook' failed with exit code 1\n":                                                                          "program '/etc/nix/hook' failed with exit code 1",
+		before + "error: program \"/etc/nix/hook\" failed due to signal 9 (Killed)\n":                                                                "program \"/etc/nix/hook\" failed due to signal 9 (Killed)",
+		before + "error: could not start program \"/etc/nix/hook\"\n":                                                                                "could not start program \"/etc/nix/hook\"",
+		before + "error: failed to run /etc/nix/hook: error: executing '/etc/nix/hook': Permission denied\n":                                         "failed to run /etc/nix/hook: error: executing '/etc/nix/hook': Permission denied",
+		"error: program '/etc/nix/hook' failed with exit code 1\n" + before + "error: Cannot build 'x'.\n       Reason: 1 dependency failed.":        "program '/etc/nix/hook' failed with exit code 1",
+		before + "error: program 'hg' failed with exit code 255\n":                                                                                   "",
+		before + "error: program \"/usr/bin/git\" failed with exit code 128\n":                                                                       "",
+		before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       > error: program '/x' failed with exit code 1\n": "",
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.CannotJudge != (hook != "") || r.NotStarted != hook || r.Forbidden || hook != "" && r.Setting != "hook" {
+			t.Errorf("%s got %+v, want %q", said, r, hook)
+		}
+	}
+	if r := CheckDegradedNetwork("error:\n       … while calling the 'exec' builtin\n\n       error: program '/x' failed with exit code 1\n", 1); r.CannotJudge {
+		t.Errorf("run by the flake itself: got %+v", r)
+	}
+	// Nix is as careful as git about who owns a repository.
+	for said, dir := range map[string]string{
+		before + "error: opening Git repository \"/a b\": repository path '/a b' is not owned by current user\n":                           "/a b",
+		before + "error: opening Git repository \"/r\": repository path '/r/.git' is not owned by current user (libgit2 error code = 7)\n": "/r",
+		"trace: error: opening Git repository \"/r\": repository path '/r' is not owned by current user\nerror: broken\n":                  "",
+	} {
+		if r := CheckDegradedNetwork(said, 1); r.CannotJudge != (dir != "") || r.NotOwned != dir {
+			t.Errorf("%s got %+v, want %q", said, r, dir)
 		}
 	}
 	// The disk, or what nix needs besides the flake.
@@ -485,6 +681,10 @@ func TestCheckDegradedNetwork_NotStarted(t *testing.T) {
 		before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       > note: build failure may have been caused by lack of free disk space\n":       false,
 		before + "error: opening file '/etc/secret': Permission denied\n":                                                                                                          false,
 		before + "error: attribute 'SQLite' missing\n":                                                                                                                             false,
+		"fatal: unable to write loose object file: No space left on device\n" + before + "error: program 'git' failed with exit code 128\n":                                        true,
+		before + "error: opening lock file \"/home/me/.cache/nix/gitv3/0.lock\": Permission denied\n":                                                                              true,
+		before + "error: opening lock file '/nix/var/nix/db/big-lock': Permission denied\n":                                                                                        false,
+		before + "error: opening Git repository \"/home/me/.cache/nix/tarball-cache-v2\": repository path '/home/me/.cache/nix/tarball-cache-v2' is not owned by current user\n":   true,
 		before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       Last 1 log lines:\n       > error: writing to file: No space left on device\n": false,
 		"error (ignored): SQLite database '/home/me/.cache/nix/eval-cache-v6/x.sqlite' is busy\n" + before + "error: broken\n":                                                     false,
 		"trace: error: writing to file: No space left on device\n" + before + "error: broken\n":                                                                                    false,
@@ -520,6 +720,9 @@ func TestCheckDegradedNetwork_NotStarted(t *testing.T) {
 		"ignored":                 "error (ignored): Resource temporarily unavailable\nerror: broken\n",
 		"about another thing":     "error: package 'x' says: unable to fork: Operation not permitted\n",
 		"about a file":            "error: opening file '/x': Operation not permitted\n",
+		"no builder, in its log":  before + "error: Cannot build 'x'.\n       Reason: builder failed with exit code 1.\n       > Reason: platform mismatch\n       > error: unable to start any build; x\n",
+		"no builder, in a trace":  "trace: error: unable to start any build; x\nerror: broken\n",
+		"no builder, in a string": "error: package 'x' says: unable to start any build; x\n",
 	} {
 		if r := CheckDegradedNetwork(said, 1); r.CannotJudge {
 			t.Errorf("%s: got %+v, though the flake is to blame", name, r)

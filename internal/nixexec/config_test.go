@@ -301,6 +301,7 @@ func TestWorks(t *testing.T) {
 	defer func(d time.Duration) { signalTime = d }(signalTime)
 	signalTime = time.Millisecond
 	asked := map[string]bool{}
+	const badStore = "correct what nix complains about. The store is set in $FLAKE_GATE_STORE, in $NIX_REMOTE or in nix.conf."
 	const busy = "GC Warning: Marker thread creation failed\nerror: Resource temporarily unavailable"
 	for name, c := range map[string]struct {
 		build, config string // what each call says before it fails
@@ -309,6 +310,16 @@ func TestWorks(t *testing.T) {
 		"it works":                 {"", "", nil},
 		"a mistake in nix.conf":    {"error: Boolean setting 'x' has invalid value 'y'", "error: Boolean setting 'x' has invalid value 'y'", &Trouble{"nix fails without this flake too: Boolean setting 'x' has invalid value 'y'", "correct what nix complains about, in a nix.conf, in $NIX_CONFIG or in the arguments after --.", true}},
 		"no access to the store":   {"error:\n       error: opening lock file '/l': Permission denied", "", &Trouble{"nix fails without this flake too: opening lock file '/l': Permission denied", "re-run it. If that does not help, correct what nix complains about, or start the nix daemon.", false}},
+		"a store it does not know": {"error: don't know how to open Nix store with scheme 'x'", "", &Trouble{"nix fails without this flake too: don't know how to open Nix store with scheme 'x'", badStore, true}},
+		"a store below a symlink":  {"error: the path '\"/x\"' is a symlink; this is not allowed for the Nix store and its parent directories", "", &Trouble{"nix fails without this flake too: the path '\"/x\"' is a symlink; this is not allowed for the Nix store and its parent directories", badStore, true}},
+		"no address of a store":    {"error: Cannot parse Nix store 'x'\nTry 'nix --help' for more information.", "", &Trouble{"nix fails without this flake too: Cannot parse Nix store 'x'", badStore, true}},
+		"a store needs a feature":  {"error: experimental Nix feature 'read-only-local-store' is disabled; add x", "", &Trouble{"nix fails without this flake too: experimental Nix feature 'read-only-local-store' is disabled; add x", badStore, true}},
+		"a store that is a file":   {"error: creating directory '/f/nix/store': Not a directory", "", &Trouble{"nix fails without this flake too: creating directory '/f/nix/store': Not a directory", badStore, true}},
+		"a store in a file, lix":   {"error: '/f' is not a directory", "", &Trouble{"nix fails without this flake too: '/f' is not a directory", badStore, true}},
+		"an option of a store":     {"error: Boolean setting 'read-only' has invalid value 'x'", "", &Trouble{"nix fails without this flake too: Boolean setting 'read-only' has invalid value 'x'", badStore, true}},
+		"no host for a store":      {"error: invalid SSH authority: '-x': host name must not start with '-'", "", &Trouble{"nix fails without this flake too: invalid SSH authority: '-x': host name must not start with '-'", badStore, true}},
+		"a newer store":            {"error: current Nix store schema is version 11, but I only support 10", "", &Trouble{"nix fails without this flake too: current Nix store schema is version 11, but I only support 10", badStore, true}},
+		"a relative store":         {"error: not an absolute path: 'x'", "", &Trouble{"nix fails without this flake too: not an absolute path: 'x'", badStore, true}},
 		"then it is stopped":       {"error: x", "kill", &Trouble{"nix fails without this flake too: x", "re-run it. If that does not help, correct what nix complains about, or start the nix daemon.", false}},
 		"it does not say why":      {" ", "", &Trouble{"nix fails without this flake too: exit status 1", "re-run it. If that does not help, correct what nix complains about, or start the nix daemon.", false}},
 		"no daemon":                {"error: cannot connect to socket at '/s': Connection refused", "", &Trouble{"nix cannot reach its store or a cache: cannot connect to socket at '/s': Connection refused", "re-run it. If that does not help, the nix daemon or that cache may not be running, or may not let this user in.", false}},

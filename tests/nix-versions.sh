@@ -3,7 +3,8 @@
 # and `flake-gate update` on a flake that imports from a package. Then a local
 # update has to keep the user's access tokens, and neither a stopped Nix, nor a
 # killed build of an import, nor a machine that does not allow one, nor a feature
-# that is switched off, nor an outage, nor a Nix that does not work is a verdict.
+# that is switched off, nor an outage, nor a Nix that does not work, nor a repository
+# of another user is a verdict. A server that is gone only holds what needs it.
 # Their plan and derivation formats differ; the answer must not.
 #
 # Usage: tests/nix-versions.sh <flake-gate binary>
@@ -11,7 +12,7 @@ set -euo pipefail
 gate="$(realpath "$1")"
 cd "$(dirname "${BASH_SOURCE[0]}")"
 work="$(mktemp -d)"
-trap 'rc=$?; [ "$rc" = 0 ] || tail -n 20 "$work/log"; rm -rf "$work"' EXIT
+trap 'rc=$?; [ "$rc" = 0 ] || tail -n 20 "$work/log"; [ -z "${server:-}" ] || kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 old="github:NixOS/nixpkgs/b6018f87da91d19d0ab4cf979885689b469cdd41" # nixos-25.11
 new="github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6"
@@ -116,6 +117,53 @@ mkdir "$work/mistake"
 echo '{ nixConfig.sandbox = "maybe"; outputs = _: { }; }' >"$work/mistake/flake.nix"
 echo '{"toplevel": "path:.#x", "acceptFlakeConfig": true}' >"$work/mistake/policy.json"
 
+# Imports from a package for another machine, and from a file on a server that is down.
+mkdir "$work/foreign" "$work/fetch"
+sed 's/x86_64-linux/riscv64-linux/' "$work/import/flake.nix" >"$work/foreign/flake.nix"
+cat >"$work/fetch/flake.nix" <<'EOF'
+{ outputs = _: { x = import (derivation { name = "test-fetch"; builder = "builtin:fetchurl"; system = "builtin"; url = "http://127.0.0.1:1/x.nix"; outputHashAlgo = "sha256"; outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; outputHashMode = "flat"; }); }; }
+EOF
+
+# A git server without any repository.
+mkdir "$work/served"
+for _ in {1..20}; do
+  port=$((20000 + RANDOM % 10000))
+  "$(git --exec-path)/git-daemon" --listen=127.0.0.1 --port="$port" --base-path="$work/served" "$work/served" 2>"$work/log" &
+  server=$!
+  sleep 0.5
+  if kill -0 "$server" 2>/dev/null; then break; fi
+  server=""
+done
+[ -n "$server" ]
+
+# The new version of "tool" reads a file from the git repository $1.
+gone_flake() {
+  rm -rf "$work/gone"
+  mkdir -p "$work/gone"/{tool,unrelated,system}
+  cd "$work/gone"
+  for input in tool unrelated; do
+    git init --quiet $input
+    echo '{ outputs = _: { new = ""; }; }' >$input/flake.nix
+    commit $input
+  done
+  cat >system/flake.nix <<EOF
+{
+  inputs.tool.url = "git+file://$PWD/tool";
+  inputs.unrelated.url = "git+file://$PWD/unrelated";
+  outputs = { tool, unrelated, ... }: {
+    x = derivation { name = "nixos-system-test"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo \${tool.new} \${unrelated.new} >\$out" ]; };
+  };
+}
+EOF
+  git init --quiet system
+  (cd system && git add . && nix flake lock)
+  commit system
+  echo '{ outputs = _: { new = "yes"; }; }' >unrelated/flake.nix
+  commit unrelated
+  echo "{ outputs = _: { new = builtins.readFile ((builtins.fetchGit { url = \"$1\"; rev = \"0123456789012345678901234567890123456789\"; }) + \"/f\"); }; }" >tool/flake.nix
+  commit tool
+}
+
 # Nix takes no store below a symlink, so a TMPDIR like this one has to be resolved.
 mkdir "$work/real"
 ln -s real "$work/link"
@@ -163,7 +211,7 @@ as_root() {
     "$@" || rc=$?
     left="$(ls -A /var/lib)"
     [ -z "$left" ] || { echo "left in /var/lib: $left"; rc=99; }
-    exit "$rc"' bash env -u TMPDIR HOME="$work/root" XDG_CACHE_HOME="$work/root" "$@"
+    exit "$rc"' bash env -u TMPDIR -u XDG_CONFIG_HOME -u GIT_CONFIG_GLOBAL HOME="$work/root" XDG_CACHE_HOME="$work/root" "$@"
 }
 # What is missing for that, "" if nothing. In CI, that is a failure.
 no_root="$( (getent group nixbld >/dev/null || echo "there is no group nixbld"; as_root true) 2>&1 || true)"
@@ -287,6 +335,58 @@ for spec in "${versions[@]}"; do
     fi
   fi
 
+  # Nor does Nix read the repository of another user, until it is told to. Lix does.
+  if [ -z "$no_root" ]; then
+    rc=0
+    # shellcheck disable=SC2016 # the inner shell expands these
+    PATH="$nix/bin:$PATH" as_root bash -c '
+      mkdir -p "$HOME" && cp -r "$1" /nix/var/nix/repo && cd /nix/var/nix/repo && git init --quiet . && git add . && chown -R 1:1 .
+      echo "{\"toplevel\": \".#x\"}" >policy.json
+      "$2" check --cold --policy policy.json >"$3" 2>&1 && exit 100
+      eval "$(sed -n "s/.*nothing was judged; if you trust it, run: //p" "$3")" && "$2" check --cold --policy policy.json >>"$3" 2>&1' \
+      bash "$work/import" "$gate" "$work/log" || rc=$?
+    asked="$(grep -c "nix does not read a git repository of another user: " "$work/log" || true)"
+    rm -f "$work/root/.gitconfig"
+    case "$version, $rc $asked" in
+    *Lix*", 100 0" | *"(Nix)"*", 0 1") echo "ok    $version, repository of another user" ;;
+    *)
+      echo "FAIL  $version, repository of another user (exit $rc)"
+      tail -n 20 "$work/log"
+      failed=1
+      ;;
+    esac
+  fi
+
+  # No machine may build it, or its file cannot be downloaded.
+  jobs=0 system=0 fetch=0
+  PATH="$nix/bin:$PATH" NIX_CONFIG="max-jobs = 0" "$gate" "${check[@]}" >"$work/log" 2>&1 || jobs=$?
+  PATH="$nix/bin:$PATH" "$gate" check --cold --repo "$work/foreign" --policy "$work/slow/policy.json" >>"$work/log" 2>&1 || system=$?
+  PATH="$nix/bin:$PATH" NIX_CONFIG="download-attempts = 1" "$gate" check --cold --repo "$work/fetch" --policy "$work/slow/policy.json" >>"$work/log" 2>&1 || fetch=$?
+  if [ "$jobs $system $fetch" = "2 2 2" ] && [ "$(grep -c "but has no machine that can: " "$work/log")" = 2 ] &&
+    grep -q "nix failed on a network error, not on this lock" "$work/log"; then
+    echo "ok    $version, no builder and no download"
+  else
+    echo "FAIL  $version, no builder and no download (exit $jobs with max-jobs = 0, $system for another system, $fetch in an outage)"
+    tail -n 40 "$work/log"
+    failed=1
+  fi
+
+  # A repository can be gone for good, and so can its server.
+  for address in "git://127.0.0.1:$port/gone" git://127.0.0.1:1/gone; do
+    (gone_flake "$address") >"$work/log" 2>&1
+    rc=0 why="eval failed: "
+    if [ "$address" = git://127.0.0.1:1/gone ]; then why="a server that its new version needs does not answer "; fi
+    PATH="$nix/bin:$PATH" GITHUB_OUTPUT='' "$gate" update --ci --wait 0 --out "$work" --repo "$work/gone/system" \
+      --policy "$work/flakes/system/policy.json" >>"$work/log" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] && grep -q '^kept: unrelated' "$work/commit-message.txt" && grep -q "^held: tool ($why" "$work/commit-message.txt"; then
+      echo "ok    $version, gone: $address"
+    else
+      echo "FAIL  $version, gone: $address (exit $rc)"
+      tail -n 40 "$work/log"
+      failed=1
+    fi
+  done
+
   # The end of the package is missing in the only cache.
   if [ ! -e "$work/cache" ]; then
     "$nix/bin/nix" build --no-link "path:$work/import#dep" >"$work/log" 2>&1
@@ -303,18 +403,23 @@ for spec in "${versions[@]}"; do
     failed=1
   fi
 
-  # No daemon, or a mistake in nix.conf. The last one is in the flake's own settings.
-  daemon=0 config=0 update=0 flake=0
+  # No daemon, or a mistake in nix.conf. The last one is in the flake's own settings. A
+  # store in the wrong place stays there, so it is not worth waiting.
+  daemon=0 config=0 update=0 flake=0 stores=""
   PATH="$nix/bin:$PATH" NIX_REMOTE=unix:///nowhere "$gate" check --repo "$work/import" --policy "$work/slow/policy.json" >"$work/log" 2>&1 || daemon=$?
   PATH="$nix/bin:$PATH" NIX_CONFIG="sandbox = maybe" "$gate" "${check[@]}" >>"$work/log" 2>&1 || config=$?
   PATH="$nix/bin:$PATH" NIX_CONFIG="sandbox = maybe" "$gate" update --repo "$work/flakes/system" \
     --policy "$work/flakes/system/policy.json" >>"$work/log" 2>&1 || update=$?
   PATH="$nix/bin:$PATH" "$gate" check --repo "$work/mistake" --policy "$work/mistake/policy.json" >>"$work/log" 2>&1 || flake=$?
-  if [ "$daemon $config $update $flake" = "2 2 2 1" ] && grep -q "nix cannot reach its store or a cache: " "$work/log" &&
+  for store in "$work/link/store" nosuch://x; do
+    PATH="$nix/bin:$PATH" FLAKE_GATE_STORE="$store" "$gate" check --repo "$work/import" --policy "$work/slow/policy.json" --json "$work/result.json" >>"$work/log" 2>&1 || true
+    stores+=" $(jq -r '"\(.exitCode) \(.permanent)"' "$work/result.json")"
+  done
+  if [ "$daemon $config $update $flake$stores" = "2 2 2 1 2 true 2 true" ] && grep -q "nix cannot reach its store or a cache: " "$work/log" &&
     [ "$(grep -c "nix fails without this flake too: option 'sandbox' has invalid value 'maybe'" "$work/log")" = 2 ]; then
     echo "ok    $version, Nix does not work"
   else
-    echo "FAIL  $version, Nix does not work (exit $daemon without a daemon, $config with a mistake in nix.conf, update $update, $flake with one in the flake)"
+    echo "FAIL  $version, Nix does not work (exit $daemon without a daemon, $config with a mistake in nix.conf, update $update, $flake with one in the flake, stores$stores)"
     tail -n 40 "$work/log"
     failed=1
   fi
