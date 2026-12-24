@@ -207,6 +207,7 @@ as_root() {
     mount --bind /dev/pts/ptmx /dev/ptmx
     mount -t tmpfs -o mode=755 none /var/lib
     mount -t tmpfs -o mode=755 none /nix/var/nix
+    [ ! -e /etc/gitconfig ] || mount --bind /dev/null /etc/gitconfig # trusts every repository in CI
     rc=0
     "$@" || rc=$?
     left="$(ls -A /var/lib)"
