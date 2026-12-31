@@ -306,3 +306,38 @@ func TestDryRunPlan_OverrideHidesSavedTrust(t *testing.T) {
 		t.Errorf("an override must point both data homes elsewhere, got %q", got)
 	}
 }
+
+// Nix can wait for ever, and shows nothing until it is done.
+func TestEveryNix_SaysThatItStillRuns(t *testing.T) {
+	defer func(d time.Duration) { slowPause = d }(slowPause)
+	defer func(f *os.File) { os.Stderr = f }(os.Stderr)
+	dir, ctx := t.TempDir(), context.Background()
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\nsleep 0.1\necho '{}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const secret = "https://me:hunter2@a?x#y"
+	for want, call := range map[string]func(){
+		"nix build":      func() { _, _, _ = DryRunPlan(ctx, DryRunOptions{Dir: dir, Toplevel: secret}) },
+		"nix derivation": func() { _, _ = DerivationShow(ctx, dir, secret, []string{"x"}, 1) },
+		"nix flake":      func() { _, _ = FlakeUpdate(ctx, dir, secret, nil, false, io.Discard) },
+		"nix flake ":     func() { _ = FlakeMetadata(ctx, dir, secret, false) },
+		"nix build ":     func() { _ = BuildToplevel(ctx, dir, secret, false) },
+	} {
+		for pause, times := range map[time.Duration]int{20 * time.Millisecond: 2, time.Hour: 0} {
+			log, err := os.Create(filepath.Join(dir, "log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stderr, slowPause = log, pause
+			call()
+			said, _ := os.ReadFile(log.Name())
+			if got := strings.Count(string(said), "?? flake-gate: "+strings.TrimSpace(want)+" has been running for "); got < times || times == 0 && got > 0 {
+				t.Errorf("%s, every %s: said %q", want, pause, said)
+			}
+			if strings.Contains(string(said), "hunter2") {
+				t.Errorf("%s: the password is in %q", want, said)
+			}
+		}
+	}
+}

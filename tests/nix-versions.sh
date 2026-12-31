@@ -15,7 +15,8 @@ work="$(mktemp -d)"
 trap 'rc=$?; [ "$rc" = 0 ] || tail -n 20 "$work/log"; [ -z "${server:-}" ] || kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 old="github:NixOS/nixpkgs/b6018f87da91d19d0ab4cf979885689b469cdd41" # nixos-25.11
-new="github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6"
+# The one of flake.lock, so that this tests what nixos-unstable has now.
+new="github:NixOS/nixpkgs/$(jq -er .nodes.nixpkgs.locked.rev ../flake.lock)"
 versions=(
   "$old#nixVersions.nix_2_28"
   "$old#nixVersions.nix_2_30"

@@ -61,6 +61,9 @@ type DryRunOptions struct {
 // signal that stopped it may take to end the context as well.
 var stopTime, signalTime = 5 * time.Second, time.Second
 
+// slowPause is how often a nix that still runs is mentioned.
+var slowPause = 10 * time.Minute
+
 // ErrStopped is a nix that something stopped, so its exit code means nothing.
 var ErrStopped = errors.New("nix was stopped")
 
@@ -138,6 +141,24 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// stillRuns says now and then that nix is not done, until the returned function is called.
+// Nix can wait for a download for ever, but also build for hours, so nobody can tell
+// when to stop it. Its arguments may have a password.
+func stillRuns(cmd *exec.Cmd) func() {
+	start, over, every, log := time.Now(), make(chan struct{}), time.NewTicker(slowPause), os.Stderr
+	go func() {
+		for {
+			select {
+			case <-over:
+				return
+			case <-every.C:
+				fmt.Fprintf(log, "?? flake-gate: nix %s has been running for %s - it may be building a package that the flake imports from, or a download is stuck\n", cmd.Args[1], time.Since(start).Round(time.Second))
+			}
+		}
+	}()
+	return func() { every.Stop(); close(over) }
+}
+
 // startedBy lists what a process has started, and what that has. Nix stops its
 // git, but not the ssh of that, which would wait for as long as the server does.
 func startedBy(pid int) (all []int) {
@@ -211,6 +232,7 @@ func Crashed(err error) bool {
 
 // output is outcome for a nix whose stdout matters.
 func output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+	defer stillRuns(cmd)()
 	out, err := cmd.Output()
 	var failed *exec.ExitError
 	if errors.As(err, &failed) {
@@ -239,6 +261,7 @@ func DryRunPlan(ctx context.Context, opts DryRunOptions) (stderr string, exitCod
 	}
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
+	defer stillRuns(cmd)()
 	err = cmd.Run()
 	err = outcome(ctx, err, errBuf.String())
 	if exitErr, ok := err.(*exec.ExitError); ok {
@@ -557,7 +580,9 @@ func FlakeUpdate(ctx context.Context, dir, toplevel string, inputs []string, acc
 	var out bytes.Buffer
 	cmd := readable(ctx, dir, args...)
 	cmd.Stdout, cmd.Stderr = &out, &out
+	done := stillRuns(cmd)
 	err := cmd.Run()
+	done()
 	_, _ = io.WriteString(log, nixconf.WithoutPasswords(out.String())) // not meanwhile: a log that blocks or fails is not nix's fault
 	return out.String(), outcome(ctx, err, out.String())
 }
@@ -573,7 +598,10 @@ func FlakeMetadata(ctx context.Context, dir, toplevel string, acceptFlakeConfig 
 	if acceptFlakeConfig {
 		args = append(args, "--accept-flake-config")
 	}
-	out, err := readable(ctx, dir, args...).CombinedOutput()
+	cmd := readable(ctx, dir, args...)
+	done := stillRuns(cmd)
+	out, err := cmd.CombinedOutput()
+	done()
 	if err = outcome(ctx, err, string(out)); err == nil {
 		return nil
 	}
@@ -593,6 +621,7 @@ func BuildToplevel(ctx context.Context, dir, toplevel string, acceptFlakeConfig 
 	}
 	cmd := command(ctx, dir, args...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	defer stillRuns(cmd)()
 	err := cmd.Run()
 	return outcome(ctx, err, "")
 }
