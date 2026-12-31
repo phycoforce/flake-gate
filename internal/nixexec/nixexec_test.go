@@ -309,35 +309,44 @@ func TestDryRunPlan_OverrideHidesSavedTrust(t *testing.T) {
 
 // Nix can wait for ever, and shows nothing until it is done.
 func TestEveryNix_SaysThatItStillRuns(t *testing.T) {
-	defer func(d time.Duration) { slowPause = d }(slowPause)
-	defer func(f *os.File) { os.Stderr = f }(os.Stderr)
+	defer func(d time.Duration, f *os.File) { slowPause, os.Stderr = d, f }(slowPause, os.Stderr)
 	dir, ctx := t.TempDir(), context.Background()
 	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\nsleep 0.1\necho '{}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	const secret = "https://me:hunter2@a?x#y"
-	for want, call := range map[string]func(){
-		"nix build":      func() { _, _, _ = DryRunPlan(ctx, DryRunOptions{Dir: dir, Toplevel: secret}) },
-		"nix derivation": func() { _, _ = DerivationShow(ctx, dir, secret, []string{"x"}, 1) },
-		"nix flake":      func() { _, _ = FlakeUpdate(ctx, dir, secret, nil, false, io.Discard) },
-		"nix flake ":     func() { _ = FlakeMetadata(ctx, dir, secret, false) },
-		"nix build ":     func() { _ = BuildToplevel(ctx, dir, secret, false) },
-	} {
-		for pause, times := range map[time.Duration]int{20 * time.Millisecond: 2, time.Hour: 0} {
-			log, err := os.Create(filepath.Join(dir, "log"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			os.Stderr, slowPause = log, pause
-			call()
-			said, _ := os.ReadFile(log.Name())
-			if got := strings.Count(string(said), "?? flake-gate: "+strings.TrimSpace(want)+" has been running for "); got < times || times == 0 && got > 0 {
-				t.Errorf("%s, every %s: said %q", want, pause, said)
-			}
-			if strings.Contains(string(said), "hunter2") {
-				t.Errorf("%s: the password is in %q", want, said)
-			}
+	const secret, imports, server = "https://me:hunter2@a?x#y", "building a package that the flake imports", "nix daemon may not be answering"
+	said := func(pause time.Duration, call func()) string {
+		log, err := os.CreateTemp(dir, "log")
+		if err != nil {
+			t.Fatal(err)
 		}
+		os.Stderr, slowPause = log, pause
+		call()
+		time.Sleep(2 * pause) // one may just be on its way
+		done, _ := os.ReadFile(log.Name())
+		time.Sleep(3 * pause)
+		if later, _ := os.ReadFile(log.Name()); len(later) > len(done) {
+			t.Errorf("nix is done, and it still says %q", later[len(done):])
+		}
+		return string(done)
+	}
+	for _, c := range []struct {
+		name, why string
+		call      func()
+	}{
+		{"build", imports, func() { _, _, _ = DryRunPlan(ctx, DryRunOptions{Dir: dir, Toplevel: secret}) }},
+		{"derivation show", server, func() { _, _ = DerivationShow(ctx, dir, secret, []string{"x"}, 1) }},
+		{"eval", server, func() { _ = nixJSON(ctx, dir, nil, new(any), "eval", secret) }},
+		{"flake update", server, func() { _, _ = FlakeUpdate(ctx, dir, secret, nil, false, io.Discard) }},
+		{"flake metadata", server, func() { _ = FlakeMetadata(ctx, dir, secret, false) }},
+	} {
+		got := said(20*time.Millisecond, c.call)
+		if n := strings.Count(got, "?? flake-gate: nix "+c.name+" has been running for "); n < 2 || strings.Count(got, c.why) != n || strings.Contains(got, "hunter2") {
+			t.Errorf("nix %s: said %q", c.name, got)
+		}
+	}
+	if got := said(20*time.Millisecond, func() { _ = BuildToplevel(ctx, dir, secret, false) }); got != "" {
+		t.Errorf("nix shows its own log here, and this says %q too", got)
 	}
 }

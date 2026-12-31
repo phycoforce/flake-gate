@@ -113,8 +113,8 @@ Most wrong passes so far came from one of these.
   switch `flakes` off in Nix, not in Lix. On the command line, a feature only
   counts for that one call.
 - Nix can wait for a stalled download for ever (2.34.9 and 2.35.6 with curl 8.24.0, unless
-  patched), and a build may take hours. Nobody can tell which it is, so `stillRuns` in
-  `nixexec` only says that Nix still runs, and never stops it.
+  patched), and a build may take hours. So `stillRuns` in `nixexec` only says that Nix
+  still runs, and never stops it.
 - Wording and formats differ between versions, and between Nix and Lix.
   `FORCE_COLOR`, `IN_SYSTEMD`, the language and a setting in `nix.conf` can change
   them too.

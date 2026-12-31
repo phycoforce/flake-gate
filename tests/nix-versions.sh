@@ -12,11 +12,12 @@ set -euo pipefail
 gate="$(realpath "$1")"
 cd "$(dirname "${BASH_SOURCE[0]}")"
 work="$(mktemp -d)"
+: >"$work/log"
 trap 'rc=$?; [ "$rc" = 0 ] || tail -n 20 "$work/log"; [ -z "${server:-}" ] || kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 old="github:NixOS/nixpkgs/b6018f87da91d19d0ab4cf979885689b469cdd41" # nixos-25.11
-# The one of flake.lock, so that this tests what nixos-unstable has now.
-new="github:NixOS/nixpkgs/$(jq -er .nodes.nixpkgs.locked.rev ../flake.lock)"
+# The one of flake.lock, so that this moves along with it.
+new="github:NixOS/nixpkgs/$(jq -er .nodes.nixpkgs.locked.rev ../flake.lock)" || { echo "FAIL  flake.lock has no nixpkgs"; exit 1; }
 versions=(
   "$old#nixVersions.nix_2_28"
   "$old#nixVersions.nix_2_30"
@@ -30,6 +31,20 @@ versions=(
   "$new#lixPackageSets.lix_2_95.lix"
   "$new#lixPackageSets.lix_2_96.lix"
 )
+
+# Nobody would test a version that nixpkgs has and this list has not.
+for set in nixVersions lixPackageSets; do
+  # shellcheck disable=SC2016 # that is Nix, not bash
+  names="$(nix eval --raw "$new#$set" --apply 'set: toString (builtins.filter
+    (name: builtins.match "(nix|lix)_2_[0-9]+" name != null && (builtins.tryEval (set.${name}.lix or set.${name}).version).success)
+    (builtins.attrNames set))' 2>"$work/log")"
+  for name in $names; do
+    case "${versions[*]} " in
+      *"#$set.$name "* | *"#$set.$name.lix "*) ;;
+      *) echo "FAIL  nixpkgs also has $set.$name, add it to the versions" && exit 1 ;;
+    esac
+  done
+done
 
 # The new version of input "tool" makes the flake import from a package no
 # cache has. Nix builds that for the batch, and is silent about it when "tool" is

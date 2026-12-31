@@ -194,7 +194,7 @@ Exit codes, for both commands:
 ## Requirements and limits
 
 - Linux, with `nix-command` and `flakes` enabled: `extra-experimental-features = nix-command flakes` in your `nix.conf`. Switching them on for one `nix run`, on its command line, is not enough, because flake-gate runs Nix too. Nix comes from your `PATH`.
-- nixpkgs 26.05 or newer, if you use the flake-parts module or `inputs.nixpkgs.follows`. flake-gate is then built with the Go of your own nixpkgs, so a security fix in Go only reaches you when you update that. Older ones have a Go that gets no fixes any more.
+- nixpkgs 25.11 or newer, if you use the flake-parts module or `inputs.nixpkgs.follows`. flake-gate is then built with the Go of your own nixpkgs. A security fix in Go only reaches you when you update that, so use a release that still gets updates.
 - `check --cold` needs user namespaces if your configuration imports a file from a package that no cache has, because Nix then has to build it in the empty store. Ubuntu restricts them. `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them until the next restart. In a systemd service, settings such as `ProtectHostname`, `PrivateDevices` and `SystemCallFilter` can get in the way too.
 - `check --cold` puts the empty store into `$TMPDIR`. Without one that is `/tmp`, or `/var/lib` for root, because as root Nix 2.30 and newer refuse to build below a directory that others can write to. The store is deleted afterwards. If flake-gate itself is killed, a `flake-gate.*` stays there, which you can delete. Lix can leave an empty `nix-builds-*` there.
 - `check` is tested in CI under Nix 2.28 to 2.36 and Lix 2.93 to 2.96. Output it does not recognize is exit 2, not a guess.
