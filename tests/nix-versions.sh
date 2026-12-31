@@ -36,7 +36,7 @@ versions=(
 for set in nixVersions lixPackageSets; do
   # shellcheck disable=SC2016 # that is Nix, not bash
   names="$(nix eval --raw "$new#$set" --apply 'set: toString (builtins.filter
-    (name: builtins.match "(nix|lix)_2_[0-9]+" name != null && (builtins.tryEval (set.${name}.lix or set.${name}).version).success)
+    (name: builtins.match "(nix|lix)_[0-9]+_[0-9]+" name != null && (builtins.tryEval (set.${name}.lix or set.${name}).version).success)
     (builtins.attrNames set))' 2>"$work/log")"
   for name in $names; do
     case "${versions[*]} " in

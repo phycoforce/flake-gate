@@ -309,18 +309,27 @@ func TestDryRunPlan_OverrideHidesSavedTrust(t *testing.T) {
 
 // Nix can wait for ever, and shows nothing until it is done.
 func TestEveryNix_SaysThatItStillRuns(t *testing.T) {
+	// It waits for two notices and not for a time, or it would fail on a busy machine.
+	const stub = `#!/bin/sh
+i=0
+while [ $i -lt "$TRIES" ] && [ "$(grep -c "has been running" "$LOG")" -lt 2 ]; do i=$((i+1)); sleep 0.01; done
+echo '{}'
+`
 	defer func(d time.Duration, f *os.File) { slowPause, os.Stderr = d, f }(slowPause, os.Stderr)
 	dir, ctx := t.TempDir(), context.Background()
-	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\nsleep 0.1\necho '{}'\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "nix"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	const secret, imports, server = "https://me:hunter2@a?x#y", "building a package that the flake imports", "nix daemon may not be answering"
-	said := func(pause time.Duration, call func()) string {
+	const pause = 20 * time.Millisecond
+	said := func(tries string, call func()) string {
 		log, err := os.CreateTemp(dir, "log")
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Setenv("LOG", log.Name())
+		t.Setenv("TRIES", tries)
 		os.Stderr, slowPause = log, pause
 		call()
 		time.Sleep(2 * pause) // one may just be on its way
@@ -336,17 +345,18 @@ func TestEveryNix_SaysThatItStillRuns(t *testing.T) {
 		call      func()
 	}{
 		{"build", imports, func() { _, _, _ = DryRunPlan(ctx, DryRunOptions{Dir: dir, Toplevel: secret}) }},
+		{"build", server, func() { _ = Works(ctx, DryRunOptions{Dir: dir}) }},
 		{"derivation show", server, func() { _, _ = DerivationShow(ctx, dir, secret, []string{"x"}, 1) }},
 		{"eval", server, func() { _ = nixJSON(ctx, dir, nil, new(any), "eval", secret) }},
 		{"flake update", server, func() { _, _ = FlakeUpdate(ctx, dir, secret, nil, false, io.Discard) }},
 		{"flake metadata", server, func() { _ = FlakeMetadata(ctx, dir, secret, false) }},
 	} {
-		got := said(20*time.Millisecond, c.call)
+		got := said("1000", c.call)
 		if n := strings.Count(got, "?? flake-gate: nix "+c.name+" has been running for "); n < 2 || strings.Count(got, c.why) != n || strings.Contains(got, "hunter2") {
 			t.Errorf("nix %s: said %q", c.name, got)
 		}
 	}
-	if got := said(20*time.Millisecond, func() { _ = BuildToplevel(ctx, dir, secret, false) }); got != "" {
+	if got := said("10", func() { _ = BuildToplevel(ctx, dir, secret, false) }); got != "" {
 		t.Errorf("nix shows its own log here, and this says %q too", got)
 	}
 }

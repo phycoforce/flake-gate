@@ -144,12 +144,12 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 // stillRuns says now and then that nix is not done, until the returned function is called.
 // Nix can wait for a server for ever, but also build for hours, so it is not stopped.
 func stillRuns(cmd *exec.Cmd) func() {
-	name, why := cmd.Args[1], "it may be building a package that the flake imports from, or waiting for a server that does not answer"
-	if name != "build" {
-		why = "a server or the nix daemon may not be answering"
-		if name != "eval" { // never what comes after that: it may have a password
-			name += " " + cmd.Args[2]
-		}
+	name, why := cmd.Args[1], "a server or the nix daemon may not be answering"
+	switch {
+	case name == "build" && cmd.Args[2] != "--expr":
+		why = "it may be building a package that the flake imports from, or waiting for a server that does not answer"
+	case name != "build" && name != "eval": // never what comes after that: it may have a password
+		name += " " + cmd.Args[2]
 	}
 	start, over, every, log := time.Now(), make(chan struct{}), time.NewTicker(slowPause), os.Stderr
 	go func() {
@@ -158,11 +158,11 @@ func stillRuns(cmd *exec.Cmd) func() {
 			case <-over:
 				return
 			case <-every.C:
-				fmt.Fprintf(log, "?? flake-gate: nix %s has been running for %s - %s. Ctrl-C stops it, and changes nothing.\n", name, time.Since(start).Round(time.Second), why)
+				fmt.Fprintf(log, "?? flake-gate: nix %s has been running for %s - %s. Stopping it changes nothing.\n", name, time.Since(start).Round(time.Second), why)
 			}
 		}
 	}()
-	return func() { every.Stop(); close(over) }
+	return func() { close(over) }
 }
 
 // startedBy lists what a process has started, and what that has. Nix stops its
