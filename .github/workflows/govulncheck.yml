@@ -18,7 +18,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # Users get the Go in the flake.lock of the release, not the one on main.
+      # nix run gives users the Go in the flake.lock of the release, not the one on main.
+      # The flake-parts module takes the one of their own nixpkgs, which nobody sees here.
       - run: git checkout "$(git describe --tags --abbrev=0)"
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:

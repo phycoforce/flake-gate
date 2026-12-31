@@ -112,6 +112,9 @@ Most wrong passes so far came from one of these.
 - `experimental-features` in a flake's `nixConfig` replaces the user's, and can
   switch `flakes` off in Nix, not in Lix. On the command line, a feature only
   counts for that one call.
+- Nix can wait for a stalled download for ever (2.34.9 and 2.35.6 with curl 8.24.0, unless
+  patched), and a build may take hours. So `stillRuns` in `nixexec` only says that Nix
+  still runs, and never stops it.
 - Wording and formats differ between versions, and between Nix and Lix.
   `FORCE_COLOR`, `IN_SYSTEMD`, the language and a setting in `nix.conf` can change
   them too.
@@ -126,5 +129,7 @@ may change for users.
 [den-nix](https://github.com/phycoforce/den-nix) pins a release and is the first
 real user of each one.
 
-A release keeps the Go of its `flake.lock`. The weekly `govulncheck` looks at the
-newest release, and stays red until one with a fixed Go is out.
+With `nix run`, a release keeps the Go of its `flake.lock`. The weekly `govulncheck`
+looks at the newest release, and stays red until one with a fixed Go is out. The
+flake-parts module and `inputs.nixpkgs.follows` build with the Go of the user's own
+nixpkgs, which that scan does not see. So the notes have to say it if Go was the reason.
